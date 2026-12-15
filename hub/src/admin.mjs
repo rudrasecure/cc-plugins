@@ -13,7 +13,11 @@
 //   node src/admin.mjs verify-audit                     check the hash chain
 //   node src/admin.mjs purge [bodyDays] [statusDays]    run retention now (default 30 30)
 //   node src/admin.mjs export <handle>                  everything stored about a member, as JSON
+//   node src/admin.mjs code-reset <handle>              remove a member's approval code (lost phone)
+//   node src/admin.mjs code-set <handle>                new approval code key, printed once (members without SSO)
+//   node src/admin.mjs chat <handle> <id>|-             the member's chat user id for offline alerts (- clears)
 import { randomBytes } from 'node:crypto';
+import { groupSecret, newSecret, otpauthUri } from './totp.mjs';
 import { audit, endSessions, openDb, purge, revokeAccessTokens, revokeSsoKeys, sha256, now, verifyAudit } from './db.mjs';
 import { makeGate } from './gate.mjs';
 
@@ -69,7 +73,7 @@ switch (cmd) {
     console.table(
       db
         .prepare(
-          `SELECT handle, display_name, email, sso_sub IS NOT NULL AS sso_linked, disabled, datetime(created_at/1000, 'unixepoch') AS created,
+          `SELECT handle, display_name, email, sso_sub IS NOT NULL AS sso_linked, totp_secret IS NOT NULL AS approval_code, chat_id, disabled, datetime(created_at/1000, 'unixepoch') AS created,
                   (SELECT group_concat(team, ',') FROM team_members t WHERE t.member = m.handle) AS teams
            FROM members m`
         )
@@ -154,7 +158,31 @@ switch (cmd) {
     console.log(JSON.stringify(makeGate({ db, secret: 'unused', member: m, config: {} }).mine(), null, 2));
     break;
   }
+  case 'code-reset': {
+    const h = member(args[0]);
+    db.prepare('UPDATE members SET totp_secret = NULL, totp_step = -1 WHERE handle = ?').run(h);
+    audit(db, 'admin', 'approval_code.reset', null, { handle: h });
+    console.log(`Removed ${h}'s approval code. They set a new one at <hub>/auth/code (with HUB_REQUIRE_APPROVAL_CODE=1 they cannot send until then).`);
+    break;
+  }
+  case 'code-set': {
+    const h = member(args[0]);
+    const secret = newSecret();
+    db.prepare('UPDATE members SET totp_secret = ?, totp_step = -1 WHERE handle = ?').run(secret, h);
+    audit(db, 'admin', 'approval_code.set', null, { handle: h, via: 'admin' });
+    console.log(`Approval code key for ${h} (shown once; give it to them privately, for their authenticator app as a time-based setup key):\n${groupSecret(secret)}\n${otpauthUri(secret, h)}`);
+    break;
+  }
+  case 'chat': {
+    const [h, id] = args;
+    member(h);
+    if (!id || !(id === '-' || /^[A-Za-z0-9@._:-]{1,64}$/.test(id))) throw new Error('usage: chat <handle> <id>|-   (the id: letters, digits and @ . _ : -)');
+    db.prepare('UPDATE members SET chat_id = ? WHERE handle = ?').run(id === '-' ? null : id, h);
+    audit(db, 'admin', 'member.chat_set', null, { handle: h, set: id !== '-' });
+    console.log(id === '-' ? `${h}: no chat id.` : `${h}: chat id ${id}.`);
+    break;
+  }
   default:
-    console.log('usage: admin.mjs add|email|rotate|disable|list|team|teams|keys|revoke-keys|audit|verify-audit|purge|export');
+    console.log('usage: admin.mjs add|email|rotate|disable|list|team|teams|keys|revoke-keys|audit|verify-audit|purge|export|code-reset|code-set|chat');
     process.exitCode = 2;
 }

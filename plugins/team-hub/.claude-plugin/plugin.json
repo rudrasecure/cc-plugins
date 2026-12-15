@@ -1,6 +1,6 @@
 {
   "name": "team-hub",
-  "version": "0.7.0",
+  "version": "0.8.0",
   "description": "Share what your agent is working on and ask a teammate's agent a question. Every question and every answer is approved by a human first.",
   "license": "MIT",
   "author": {

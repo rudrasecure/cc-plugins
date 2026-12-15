@@ -18,6 +18,8 @@ export class HubError extends Error {
   constructor(
     message: string,
     readonly status: number,
+    // Why the hub refused, when it says (approval codes: code_required, code_wrong, code_setup, code_locked).
+    readonly reason: string | null = null,
   ) {
     super(message)
   }

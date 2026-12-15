@@ -12,7 +12,7 @@
       "name": "team-hub",
       "source": "./plugins/team-hub",
       "description": "Share what your agent is working on and ask a teammate's agent a question. Every question and every answer is approved by a human first.",
-      "version": "0.7.0",
+      "version": "0.8.0",
       "author": {
         "name": "RudraSecure"
       },

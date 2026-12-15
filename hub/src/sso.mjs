@@ -20,6 +20,7 @@
 // Pending sign-ins live in memory only: a restart cancels them.
 import { constants, createHash, createPublicKey, randomBytes, timingSafeEqual, verify as verifySig } from 'node:crypto';
 import { audit, issueSsoKey, now, sha256 } from './db.mjs';
+import { checkCode, groupSecret, newSecret, otpauthUri } from './totp.mjs';
 import { renderDashboard } from './dashboard.mjs';
 
 const FLOW_TTL_MS = 10 * 60_000;
@@ -117,6 +118,7 @@ export function makeSso({ db, config, fetchImpl = fetch }) {
   const logins = new Map(); // state -> { hash, nonce, verifier, cookie }
   const confirms = new Map(); // confirm id -> { hash, member, email, cookie, csrf }
   const adminSessions = new Map(); // sha256(cookie) -> { member, expires }
+  const enrols = new Map(); // id -> { member, secret, cookie, csrf, created }: approval-code setups waiting for their first code
   const hits = new Map(); // `${kind}:${ip}` -> { n, since }
   const POLL_INTERVAL_S = config.ssoPollSeconds ?? 5;
   let discovery = null;
@@ -143,6 +145,7 @@ export function makeSso({ db, config, fetchImpl = fetch }) {
     for (const [h, f] of flows) if (f.expires < t) (flows.delete(h), byUser.delete(f.userCode));
     for (const [k, l] of logins) if (l.created + FLOW_TTL_MS < t) logins.delete(k);
     for (const [k, c] of confirms) if (c.created + FLOW_TTL_MS < t) confirms.delete(k);
+    for (const [k, c] of enrols) if (c.created + FLOW_TTL_MS < t) enrols.delete(k);
     for (const [k, e] of hits) if (t - e.since > 600_000) hits.delete(k);
     for (const [k, a] of adminSessions) if (a.expires < t) adminSessions.delete(k);
   }, 60_000);
@@ -289,6 +292,18 @@ export function makeSso({ db, config, fetchImpl = fetch }) {
 <form method="post" action="/auth/device/verify"><input name="user_code" autocomplete="off" autofocus placeholder="XXXX-XXXX" maxlength="9"> <button>Continue</button></form>
 <p>If you did not just start a sign-in yourself, close this page.</p>`;
 
+  // The secret is shown as text: type it into the authenticator app as a
+  // "setup key" (time-based). The link opens the app on a phone that reads it.
+  const enrolForm = (id, e, msg = '') =>
+    `${msg ? `<p class="warn">${esc(msg)}</p>` : ''}<p>You are <b>${esc(e.member)}</b>.</p>
+<p>1. In your authenticator app, add an account by <b>setup key</b> (sometimes "enter a key manually"), time-based, with this key:</p>
+<p class="code">${esc(groupSecret(e.secret))}</p>
+<p>Account name: <b>${esc(`Team hub (${e.member})`)}</b>. On a phone, this link may open the app directly: <a href="${esc(otpauthUri(e.secret, e.member))}">add to authenticator</a>.</p>
+<p>2. Type the 6-digit code the app shows now:</p>
+<form method="post" action="/auth/code/confirm"><input type="hidden" name="id" value="${esc(id)}"><input type="hidden" name="csrf" value="${esc(e.csrf)}">
+<input name="code" inputmode="numeric" autocomplete="one-time-code" maxlength="8" autofocus placeholder="123456"> <button>Turn on</button></form>
+<p class="warn">Keep this key only in the app. Anyone who has it can make your codes.</p>`;
+
   // ---------------- routes
   async function handle(req, res, url) {
     const ip = clientIp(req, config);
@@ -356,6 +371,51 @@ export function makeSso({ db, config, fetchImpl = fetch }) {
 
     // --- browser side
     if (path === '/auth/device' && req.method === 'GET') return page(res, 200, 'Sign in to the team hub', codeForm());
+
+    // Approval code setup: only after a fresh company sign-in in a browser,
+    // so a member's key (or anything holding it) can never set or change it.
+    if (path === '/auth/code' && req.method === 'GET') {
+      return page(
+        res,
+        200,
+        'Set up your approval code',
+        `<p>With an approval code, sending an answer (or a decline reason) in your name needs a 6-digit code from an authenticator app on your phone, so your hub key alone cannot send for you.</p>
+<p>You need an authenticator app (Google Authenticator, Microsoft Authenticator, Zoho OneAuth, 1Password, …). Setting up again replaces your old code.</p>
+<p><a id="continue" href="/auth/code/login">Continue to your company sign-in</a></p>`
+      );
+    }
+    if (path === '/auth/code/login' && req.method === 'GET') {
+      if (limited('enrol', ip, config.ssoStartsPer10Min ?? 10)) return page(res, 429, 'Set up your approval code', '<p>Too many tries. Wait 10 minutes.</p>');
+      const state = rand();
+      const nonce = rand();
+      const verifier = rand(32);
+      const cookie = rand();
+      logins.set(state, { kind: 'code', nonce, verifier, cookie: sha256(cookie), created: now() });
+      res.writeHead(302, { location: await authorizeUrl(state, nonce, verifier), 'cache-control': 'no-store', 'referrer-policy': 'no-referrer', 'set-cookie': setCookie(cookie) });
+      return res.end();
+    }
+    if (path === '/auth/code/confirm' && req.method === 'POST') {
+      if (!sameOrigin(req)) return page(res, 403, 'Set up your approval code', '<p>This form must be sent from the hub\'s own page.</p>');
+      if (limited('enrol-code', ip, config.ssoCodeTriesPer10Min ?? 20)) return page(res, 429, 'Set up your approval code', '<p>Too many tries. Wait 10 minutes.</p>');
+      const body = await readBody(req);
+      const e = enrols.get(String(body.id ?? ''));
+      if (!e || e.created + FLOW_TTL_MS < now() || !same(sha256(cookieOf(req)), e.cookie) || !same(body.csrf, e.csrf)) {
+        return page(res, 400, 'Set up your approval code', '<p>This page has expired. <a href="/auth/code">Start again</a>.</p>');
+      }
+      const step = checkCode(e.secret, body.code, now());
+      if (step == null) return page(res, 400, 'Set up your approval code', enrolForm(body.id, e, 'That code is not right. Check the key you typed and your phone\'s clock, then type the current code.'));
+      enrols.delete(String(body.id));
+      const old = db.prepare('SELECT totp_secret FROM members WHERE handle = ?').get(e.member);
+      db.prepare('UPDATE members SET totp_secret = ?, totp_step = ? WHERE handle = ?').run(e.secret, step, e.member);
+      audit(db, e.member, 'approval_code.set', null, { replaced: !!old?.totp_secret, via: 'sso' });
+      return page(
+        res,
+        200,
+        'Approval code is on',
+        `<p>Done, <b>${esc(e.member)}</b>. From now on, sending an answer or a decline reason in your name needs the current code from your authenticator app. Claude Code asks for it when you accept.</p><p>Lost your phone? Ask the hub admin to reset it, then set it up again here.</p>`,
+        { 'set-cookie': clearCookie }
+      );
+    }
     if (path === '/auth/device/verify' && req.method === 'POST') {
       if (!sameOrigin(req)) return page(res, 403, 'Team hub sign-in', '<p>This form must be sent from the hub\'s own page.</p>');
       if (limited('code', ip, config.ssoCodeTriesPer10Min ?? 20)) return page(res, 429, 'Team hub sign-in', '<p>Too many tries. Wait 10 minutes.</p>');
@@ -386,8 +446,9 @@ export function makeSso({ db, config, fetchImpl = fetch }) {
       // The admin page signs in through here too (the provider has
       // one registered redirect); it has no device flow behind it.
       const isAdmin = l.kind === 'admin';
-      const f = isAdmin ? null : flows.get(l.hash);
-      if (!isAdmin && (!f || f.status !== 'pending' || f.expires < now())) return page(res, 400, 'Team hub sign-in', '<p>This sign-in has expired. Start again in your terminal.</p>');
+      const isEnrol = l.kind === 'code';
+      const f = isAdmin || isEnrol ? null : flows.get(l.hash);
+      if (!isAdmin && !isEnrol && (!f || f.status !== 'pending' || f.expires < now())) return page(res, 400, 'Team hub sign-in', '<p>This sign-in has expired. Start again in your terminal.</p>');
       // A sign-in that fails here is over: the terminal hears why at its next
       // poll and stops waiting, so a fresh sign-in can start at once.
       const fail = (why) => {
@@ -456,6 +517,12 @@ export function makeSso({ db, config, fetchImpl = fetch }) {
       if (!m.sso_sub) {
         db.prepare('UPDATE members SET sso_sub = ? WHERE handle = ? AND sso_sub IS NULL').run(String(claims.sub), m.handle);
         audit(db, m.handle, 'sso.linked', null, { email_sha: sha256(email) });
+      }
+      if (isEnrol) {
+        const id = rand();
+        const e = { member: m.handle, secret: newSecret(), cookie: l.cookie, csrf: rand(), created: now() };
+        enrols.set(id, e);
+        return page(res, 200, 'Set up your approval code', enrolForm(id, e));
       }
       if (isAdmin) {
         if (!(config.admins ?? []).includes(m.handle)) {

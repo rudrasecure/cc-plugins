@@ -58,7 +58,7 @@ The hub sees the form *answer* that comes back over MCP. It cannot see a person 
 - the asker, other members, and anyone without the token;
 - B's agent going through Claude Code, because Claude Code shows forms to the person and the model cannot answer them;
 
-but not code running as B with B's token. The inbox pane and the in-chat dialog approve over plain REST (`/api/.../start` then `/finish`), so such code does not even need to speak MCP: two HTTP calls with the token are enough. The hub and plugin narrow this: short-lived access tokens, a key file the agent's tools are denied, and managed settings that block other hooks and mods. See [`docs/team-hub-security.md`](../docs/team-hub-security.md). A strict mode using URL elicitation, where the approval happens in a browser session the agent doesn't have, would close the gap if that is ever needed.
+but not code running as B with B's token. The inbox pane and the in-chat dialog approve over plain REST (`/api/.../start` then `/finish`), so such code does not even need to speak MCP: two HTTP calls with the token are enough. The hub and plugin narrow this: short-lived access tokens, a key file the agent's tools are denied, and managed settings that block other hooks and mods. See [`docs/team-hub-security.md`](../docs/team-hub-security.md). For sending, **approval codes** (below) close most of it: with one set up, the token alone cannot send an answer or a decline reason; that also needs the current code from the member's phone. Accepting a question, Reject and Later still work with the token alone, since they send nothing.
 
 ### Hardening
 
@@ -91,7 +91,7 @@ npm ci
 HUB_DB=/var/lib/team-hub/hub.db HUB_HOST=127.0.0.1 HUB_PORT=8787 npm start
 ```
 
-Put it behind a TLS reverse proxy. The plugin's hub URL is the proxy's base URL.
+Serve it over HTTPS: either set `HUB_TLS_CERT` and `HUB_TLS_KEY` (below, and "HTTPS on an office network"), or put it behind a TLS reverse proxy. The plugin's hub URL is the https base URL.
 
 | Variable | Default | Meaning |
 |---|---|---|
@@ -119,8 +119,56 @@ Put it behind a TLS reverse proxy. The plugin's hub URL is the proxy's base URL.
 | `HUB_SSO_ALLOWED_DOMAINS` | empty (any) | Comma-separated email domains that may sign in |
 | `HUB_SSO_KEY_DAYS` | `30` | Life of a key from an SSO sign-in |
 | `HUB_SSO_ONLY` | off | If `1`, admin-issued keys stop working: members must sign in |
+| `HUB_TLS_CERT`, `HUB_TLS_KEY` | empty | PEM certificate chain and key: the hub serves https on `HUB_PORT`. Changed files are picked up within 10 minutes (renewals need no restart) |
+| `HUB_HTTP_PORT` | empty | With TLS on, also serve plain http on this port, only while members move to the https URL |
+| `HUB_REQUIRE_APPROVAL_CODE` | off | If `1`, every member needs an approval code to send an answer or a decline reason (see "Approval codes"). Off: only members who set one up |
+| `HUB_ALERT_WEBHOOK` | empty | Team chat incoming webhook for offline alerts (a secret). Empty: no alerts |
+| `HUB_ALERT_KIND` | `generic` | `discord`, `slack` or `generic` (`{"text": ...}`) |
+| `HUB_ALERT_DELAY_SECONDS` | `60` | How long a question waits before its member may be alerted |
+| `HUB_ALERT_OFFLINE_MINUTES` | `5` | A member is offline when none of their sessions called the hub for this long |
 
 Requests with an `Origin` header are refused, so a web page cannot drive the hub from a member's browser. The SSO pages under `/auth/` are the exception: they accept only forms from the hub's own origin.
+
+### Approval codes
+
+A member's key lets anything that holds it call the hub as them. With an approval code, the steps that send the member's words to the asker need one more thing the key file does not have: the current 6-digit code from an authenticator app on the member's phone (RFC 6238, the standard kind).
+
+- **What needs it:** `answer/finish` with `send`, and a decline (`review/finish` or `answer/finish`) that carries a reason. Accepting a question, Reject and Later do not: they send nothing. The same rules apply to the MCP forms, which get a code field.
+- **Who needs it:** a member who has set one up, always. Everyone, with `HUB_REQUIRE_APPROVAL_CODE=1`. A member without one is then refused with a link to set it up.
+- **Setting it up** happens only in a browser, after a fresh company sign-in: `/auth/code`. The hub shows the key once and turns it on after the first right code. A key or bearer token can never set or change it. For a member without SSO, an admin can make one on the hub's machine: `admin code-set <handle>`. A lost phone: `admin code-reset <handle>`, then set it up again.
+- **Each code works once**; the step right after is fine, so a member who sends twice within 30 seconds waits for the next code. A wrong code uses nothing up: the same approval works with the right code. After 5 wrong codes in 10 minutes the member waits 10 minutes. Wrong codes and set-ups are in the audit log; a sent answer's audit entry says `coded`.
+- **REST:** the start calls answer `needsCode`; finish calls take `code`. A refusal is 409 with `reason`: `code_required`, `code_wrong`, `code_locked` or `code_setup`.
+- **What it does not stop:** code running as the member that waits for them to type a code and races it, or a member who types their code where something else can read it. The plugin asks only in Claude Code's own dialog, which is not added to the conversation, and the agent is told never to ask for the code. The secret is stored in the hub's database, readable only by the hub's service user.
+
+### Offline alerts
+
+When a question waits for a member and none of their Claude Code sessions has called the hub for `HUB_ALERT_OFFLINE_MINUTES`, the hub posts to the team chat's incoming webhook and @mentions them: "<sender> sent you a question on the team hub. Open Claude Code and run /hub to see it." Never the subject or the question: those stay on the hub.
+
+- Once per question, after `HUB_ALERT_DELAY_SECONDS`; a member who is online then is not alerted for it. At most one alert per member per 10 minutes (it counts the others). Questions older than 6 hours are not alerted.
+- The member's chat id comes from `admin chat <handle> <id>`: a Discord user id (digits) or a Slack member id (`U…`). Without one the alert names them without a mention. Discord alerts allow only that one mention.
+- Each alert is in the audit log (`alert.sent` or `alert.failed` with the HTTP status), never the webhook URL. A failed post never fails the question.
+
+### HTTPS on an office network
+
+A hub that only the office reaches can still have a normal, publicly trusted certificate:
+
+1. Pick a name under a domain whose DNS has an API (for example `teamhub.example.com`), and add an **A record to the hub's private address**, DNS only (not proxied). Office machines then resolve it like any name; from outside it leads nowhere. The name and the private address become public; nothing else does.
+2. Get a Let's Encrypt certificate with the **DNS-01 challenge**, so nothing has to be reachable from the internet. With certbot and the DNS provider's plugin (Cloudflare shown), and a token that can only edit DNS in that zone:
+   ```
+   sudo apt install certbot python3-certbot-dns-cloudflare
+   sudo install -m 600 /dev/stdin /etc/letsencrypt/cloudflare.ini   # dns_cloudflare_api_token = ...
+   sudo certbot certonly --dns-cloudflare --dns-cloudflare-credentials /etc/letsencrypt/cloudflare.ini -d teamhub.example.com
+   ```
+3. A deploy hook copies the files where the hub's user can read them (`/etc/letsencrypt/renewal-hooks/deploy/team-hub`):
+   ```
+   #!/bin/sh
+   install -d -m 0750 -o root -g team-hub /etc/team-hub/tls
+   install -m 0640 -o root -g team-hub /etc/letsencrypt/live/teamhub.example.com/fullchain.pem /etc/team-hub/tls/cert.pem
+   install -m 0640 -o root -g team-hub /etc/letsencrypt/live/teamhub.example.com/privkey.pem /etc/team-hub/tls/key.pem
+   ```
+   certbot's timer renews it; the hub picks up the new files by itself.
+4. In `hub.env`: `HUB_TLS_CERT`, `HUB_TLS_KEY`, `HUB_PORT` (the https port), `HUB_HTTP_PORT` (the old plain port, for the move-over), `HUB_PUBLIC_URL=https://teamhub.example.com:<port>`, and `HUB_ALLOWED_HOSTS=teamhub.example.com`. Add the new redirect URI (`HUB_PUBLIC_URL` + `/auth/callback`) at the SSO provider **before** changing `HUB_PUBLIC_URL`.
+5. Members set the plugin's hub URL to the https one. Their keys keep working. When everyone has moved, remove `HUB_HTTP_PORT`.
 
 ### Replies to the asking session, consultations, notes
 
@@ -153,10 +201,13 @@ npm run admin -- audit --limit 100 [--member alice]
 npm run admin -- verify-audit
 npm run admin -- purge [bodyDays] [statusDays]
 npm run admin -- export alice        # everything stored about a member
+npm run admin -- code-reset alice    # remove alice's approval code (lost phone)
+npm run admin -- code-set carol      # new approval code key, printed once (members without SSO)
+npm run admin -- chat alice 123456789012345678   # chat id for offline alerts (- clears)
 ```
 
 Rotating or disabling a member also revokes their access tokens and SSO keys. Changing a member's email unbinds their SSO account; the next sign-in binds again. An older database is upgraded when the hub opens it; back it up first with `sqlite3 hub.db ".backup hub.db.bak"` (a plain copy can miss data still in the WAL file).
 
 ## Not built yet
 
-An email or chat ping to members who are offline.
+Passkeys (a touch or fingerprint in the browser) in place of approval codes.

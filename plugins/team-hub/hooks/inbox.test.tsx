@@ -446,6 +446,47 @@ test('send_answer is approved in the chat: a long answer is shown whole, the hub
   expect(JSON.stringify(res)).toMatch(/Sent to carol/)
 })
 
+// With an approval code set up, the hub wants the code to send.
+function codeHub() {
+  const hub = fakeHub()
+  hub.inbox.incoming.shift()
+  const answer = hub.answer
+  hub.answer = (path, body) => {
+    if (path === '/requests/req_2/answer/finish' && body.decision === 'send') {
+      if (!body.code) return { __status: 409, error: 'Type the 6-digit code.', reason: 'code_required' }
+      if (body.code !== '123456') return { __status: 409, error: 'That code is wrong.', reason: 'code_wrong' }
+    }
+    return answer(path, body)
+  }
+  return hub
+}
+
+test('with an approval code, Accept asks for the code and sends with it; a wrong one is asked again', OPTIONS, async ($, on) => {
+  const hub = codeHub()
+  const seen = stubEngine(on, hub, { typing: '', answers: ['Accept', '654321', '123 456'] })
+  await $.session.start(CHAT)
+  for (let i = 0; i < 3; i++) await seen.clock.advance(1)
+  const sends = finishes(hub, '/requests/req_2/answer/finish').filter(c => c.body.decision === 'send')
+  expect(sends.map(c => c.body.code ?? null)).toEqual([null, '654321', '123456'])
+  expect(seen.asks[1]!.question).toMatch(/6-digit code from your authenticator app/)
+  expect(seen.asks[2]!.question).toMatch(/did not work/)
+  expect(seen.logs.join('\n')).toMatch(/answer sent to carol/)
+  // The code is not in anything Claude or the transcript gets.
+  expect(seen.logs.join('\n')).not.toMatch(/123456|654321/)
+  expect(seen.prompts.join('\n')).not.toMatch(/123456|654321/)
+})
+
+test('with an approval code, cancelling the code sends nothing and parks the draft', OPTIONS, async ($, on) => {
+  const hub = codeHub()
+  const seen = stubEngine(on, hub, { typing: 'x', answers: ['Accept', 'Cancel'] })
+  await $.session.start(CHAT)
+  await seen.clock.advance(1)
+  const res = (await $.tool.call({ tool: 'mcp__plugin_team-hub_team-hub__send_answer', request_id: 'req_2', answer: 'Use 16.4.' } as never)) as unknown
+  expect(JSON.stringify(res)).not.toMatch(/Sent to/)
+  expect(finishes(hub, '/requests/req_2/answer/finish').map(c => c.body.decision)).toEqual(['send', 'reject'])
+  expect(seen.logs.join('\n')).toMatch(/nothing sent to carol: no approval code/)
+})
+
 test('a draft rejected from send_answer is not offered again when the turn ends', OPTIONS, async ($, on) => {
   const hub = fakeHub()
   hub.inbox.incoming.shift()

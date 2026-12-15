@@ -59,29 +59,30 @@ export async function handleApi(req, url, { db, secret, member, config }) {
     if (m) {
       const [, id, kind, step] = m;
       if (kind === 'review' && step === 'start') {
-        const { state, request: r, flags } = gate.startReview(id);
-        return [200, { state, from: r.sender, subject: r.topic, body: r.body, createdAt: r.created_at, flags }];
+        const { state, request: r, flags, needsCode } = gate.startReview(id);
+        return [200, { state, from: r.sender, subject: r.topic, body: r.body, createdAt: r.created_at, flags, needsCode }];
       }
       if (kind === 'review') {
-        const res = gate.finishReview(id, str(body.state), { decision: str(body.decision), reason: str(body.reason) });
+        const res = gate.finishReview(id, str(body.state), { decision: str(body.decision), reason: str(body.reason), code: str(body.code) });
         return [200, { outcome: res.outcome, reason: res.reason ?? null }];
       }
       if (step === 'start') {
         const parked = gate.parkedDrafts().find((p) => p.request_id === id);
-        const { state, draft, flags } = gate.startAnswer(id, str(body.draft) ?? parked?.draft);
-        return [200, { state, draft, flags }];
+        const { state, draft, flags, needsCode } = gate.startAnswer(id, str(body.draft) ?? parked?.draft);
+        return [200, { state, draft, flags, needsCode }];
       }
       const res = gate.finishAnswer(id, str(body.state), {
         decision: str(body.decision),
         replacement: str(body.replacement),
         reason: str(body.reason),
         note: str(body.note),
+        code: str(body.code),
       });
       return [200, { outcome: res.outcome, text: res.text ?? null, edited: res.edited ?? false }];
     }
     return [404, { error: 'not found' }];
   } catch (e) {
-    if (isGateError(e)) return [409, { error: e.message }];
+    if (isGateError(e)) return [409, { error: e.message, ...(e.reason ? { reason: e.reason } : {}) }];
     if (e.status) return [e.status, { error: e.message }];
     throw e;
   }

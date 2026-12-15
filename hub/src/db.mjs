@@ -201,6 +201,16 @@ function migrate(db) {
   const mcols = db.prepare(`SELECT name FROM pragma_table_info('members')`).all().map((c) => c.name);
   if (!mcols.includes('email')) db.exec('ALTER TABLE members ADD COLUMN email TEXT');
   if (!mcols.includes('sso_sub')) db.exec('ALTER TABLE members ADD COLUMN sso_sub TEXT');
+  // Approval codes (src/totp.mjs): the secret and the last time step used,
+  // so each code works once. Set only through an SSO sign-in in a browser
+  // (or by an admin on the hub's own machine), never with a member's key.
+  if (!mcols.includes('totp_secret')) db.exec('ALTER TABLE members ADD COLUMN totp_secret TEXT');
+  if (!mcols.includes('totp_step')) db.exec('ALTER TABLE members ADD COLUMN totp_step INTEGER NOT NULL DEFAULT -1');
+  // Offline alerts: when the member last called the hub, and their id in the
+  // team chat (for an @mention).
+  if (!mcols.includes('last_seen')) db.exec('ALTER TABLE members ADD COLUMN last_seen INTEGER');
+  if (!mcols.includes('chat_id')) db.exec('ALTER TABLE members ADD COLUMN chat_id TEXT');
+  if (!cols.includes('alerted_at')) db.exec('ALTER TABLE requests ADD COLUMN alerted_at INTEGER');
   db.exec('CREATE UNIQUE INDEX IF NOT EXISTS members_email ON members(email) WHERE email IS NOT NULL');
   db.exec('CREATE UNIQUE INDEX IF NOT EXISTS members_sso_sub ON members(sso_sub) WHERE sso_sub IS NOT NULL');
   db.exec(TRIGGERS);

@@ -179,8 +179,9 @@ async function hubCall<T>(
     // Not JSON: report the status below.
   }
   if (!res.ok) {
-    const msg = parsed && typeof parsed === 'object' && 'error' in parsed ? String((parsed as { error: unknown }).error) : `HTTP ${res.status}`
-    throw new HubError(msg, res.status)
+    const p = parsed && typeof parsed === 'object' ? (parsed as { error?: unknown; reason?: unknown }) : null
+    const msg = p && 'error' in p ? String(p.error) : `HTTP ${res.status}`
+    throw new HubError(msg, res.status, p && typeof p.reason === 'string' ? p.reason : null)
   }
   return parsed as T
 }
@@ -214,19 +215,44 @@ async function hubReviewStart($: EngineInterface, cfg: HubConfig, id: string) {
     $, cfg, 'POST', req(id, 'review/start'), {},
   )
 }
-async function hubReviewFinish($: EngineInterface, cfg: HubConfig, id: string, state: string, decision: 'accept' | 'decline', reason: string) {
-  return hubCall<{ outcome: string }>($, cfg, 'POST', req(id, 'review/finish'), { state, decision, reason })
+async function hubReviewFinish($: EngineInterface, cfg: HubConfig, id: string, state: string, decision: 'accept' | 'decline', reason: string, code?: string) {
+  return hubCall<{ outcome: string }>($, cfg, 'POST', req(id, 'review/finish'), { state, decision, reason, ...(code ? { code } : {}) })
 }
 async function hubAnswerStart($: EngineInterface, cfg: HubConfig, id: string, draft?: string) {
   return hubCall<{ state: string; draft: string; flags: string[] }>($, cfg, 'POST', req(id, 'answer/start'), draft === undefined ? {} : { draft })
 }
 // 'reject' sends nothing and keeps the draft parked in /hub.
 async function hubAnswerFinish(
-  $: EngineInterface, cfg: HubConfig, id: string, state: string, decision: 'send' | 'decline' | 'reject', replacement: string, reason: string, note = '',
+  $: EngineInterface, cfg: HubConfig, id: string, state: string, decision: 'send' | 'decline' | 'reject', replacement: string, reason: string, note = '', code?: string,
 ) {
   return hubCall<{ outcome: string; text: string | null }>($, cfg, 'POST', req(id, 'answer/finish'), {
-    state, decision, replacement, reason, ...(note ? { note } : {}),
+    state, decision, replacement, reason, ...(note ? { note } : {}), ...(code ? { code } : {}),
   })
+}
+
+// Approval codes: when the hub wants the member's code (to send an answer or
+// a decline reason in their name), ask for it in the chat and try again. The
+// code goes to the hub only; it never reaches Claude or the transcript.
+const NO_CODE = 'no_code_given'
+async function withCode<T>($: EngineInterface, cfg: HubConfig, what: string, run: (code?: string) => Promise<T>): Promise<T> {
+  let code: string | undefined
+  for (let tries = 0; ; tries++) {
+    try {
+      return await run(code)
+    } catch (e) {
+      if (!(e instanceof HubError) || !['code_required', 'code_wrong'].includes(e.reason ?? '') || tries >= 3) throw e
+      const typed = await askOrLater(
+        $,
+        `${e.reason === 'code_wrong' ? 'That code did not work (wrong, or already used: wait for the next one). ' : ''}` +
+          `To ${what}, type the 6-digit code from your authenticator app under "Other". Nothing is sent without it.`,
+        ['Cancel', 'I have no code set up'],
+      )
+      if (typed === 'I have no code set up') throw new HubError(`set up an approval code in a browser at ${cfg.url}/auth/code, then try again`, 409, NO_CODE)
+      const digits = (typed ?? '').replace(/\s/g, '')
+      if (!/^\d{6}$/.test(digits)) throw new HubError('no approval code was given, so nothing was sent', 409, NO_CODE)
+      code = digits
+    }
+  }
 }
 
 const short = (s: string, n: number) => (s.length > n ? `${s.slice(0, n - 1)}…` : s)
@@ -707,7 +733,7 @@ type AnswerItem = Extract<OpenItem, { kind: 'answer' }>
 
 async function finishReview($: EngineInterface, cfg: HubConfig, item: ReviewItem, decision: 'accept' | 'decline', reason: string): Promise<void> {
   const res = await withFresh(
-    s => hubReviewFinish($, cfg, item.id, s, decision, reason),
+    s => withCode($, cfg, `decline with your reason to ${item.from}`, code => hubReviewFinish($, cfg, item.id, s, decision, reason, code)),
     item.state,
     async () => {
       const q = await hubReviewStart($, cfg, item.id)
@@ -777,7 +803,8 @@ async function finishAnswer(
   $: EngineInterface, cfg: HubConfig, item: AnswerItem, decision: 'send' | 'decline' | 'reject', typed: string, reason: string, note = '',
 ): Promise<{ outcome: string; text: string | null }> {
   const res = await withFresh(
-    s => hubAnswerFinish($, cfg, item.id, s, decision, typed, reason, note),
+    s => withCode($, cfg, decision === 'send' ? `send this to ${item.from}` : `decline with your reason to ${item.from}`, code =>
+      hubAnswerFinish($, cfg, item.id, s, decision, typed, reason, note, code)),
     item.state,
     async () => {
       const d = await hubAnswerStart($, cfg, item.id)
@@ -825,7 +852,16 @@ async function approveAnswer(
     await finishAnswer($, cfg, item, 'reject', '', '')
     return { outcome: choice === 'Reject' ? 'rejected' : 'parked' }
   }
-  const res = await finishAnswer($, cfg, item, 'send', '', '', note)
+  let res: { outcome: string; text: string | null }
+  try {
+    res = await finishAnswer($, cfg, item, 'send', '', '', note)
+  } catch (e) {
+    // No code given: send nothing and keep the draft parked in /hub.
+    if (!(e instanceof HubError) || e.reason !== NO_CODE) throw e
+    $.ui.log(`team hub: nothing sent to ${item.from}: ${e.message}`)
+    await finishAnswer($, cfg, item, 'reject', '', '')
+    return { outcome: 'parked' }
+  }
   return res.outcome === 'answered' ? { outcome: 'answered', text: res.text ?? item.draft, note } : { outcome: 'parked' }
 }
 

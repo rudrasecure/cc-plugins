@@ -1,6 +1,8 @@
 // Team hub HTTP service. Serves MCP (both the 2026-07-28 and 2025 protocol
 // eras) at /mcp, authenticated by a per-member bearer token.
 import { createServer } from 'node:http';
+import { createServer as createTlsServer } from 'node:https';
+import { readFileSync, statSync } from 'node:fs';
 import { Readable } from 'node:stream';
 import { pathToFileURL } from 'node:url';
 import { randomUUID } from 'node:crypto';
@@ -9,6 +11,7 @@ import { auditHead, changedSince, getSecret, memberByToken, onAudit, openDb, pur
 import { buildServer } from './tools.mjs';
 import { handleApi } from './api.mjs';
 import { clientIp, makeSso } from './sso.mjs';
+import { makeAlerts, makeSeen } from './alerts.mjs';
 
 export function loadConfig(env = process.env) {
   return {
@@ -47,6 +50,21 @@ export function loadConfig(env = process.env) {
     // Behind a TLS proxy: take the client address from X-Forwarded-For, for
     // the per-address limits. Only with a proxy that sets that header itself.
     trustProxy: ['1', 'true', 'yes'].includes(String(env.HUB_TRUST_PROXY ?? '').toLowerCase()),
+    // Approval codes for everyone: sending an answer or a decline reason
+    // needs a code from the member's authenticator app (src/totp.mjs). Off:
+    // only members who set one up need it.
+    requireApprovalCode: ['1', 'true', 'yes'].includes(String(env.HUB_REQUIRE_APPROVAL_CODE ?? '').toLowerCase()),
+    // HTTPS: the certificate chain and key files (PEM). The hub then serves
+    // https on HUB_PORT, and reloads the files when they change (renewals).
+    // HUB_HTTP_PORT also keeps plain http on that port, for a move-over only.
+    tlsCert: env.HUB_TLS_CERT ?? '',
+    tlsKey: env.HUB_TLS_KEY ?? '',
+    httpPort: env.HUB_HTTP_PORT ? Number(env.HUB_HTTP_PORT) : null,
+    // Offline alerts to the team chat, see src/alerts.mjs.
+    alertWebhook: env.HUB_ALERT_WEBHOOK ?? '',
+    alertKind: (env.HUB_ALERT_KIND ?? 'generic').toLowerCase(),
+    alertDelaySeconds: Number(env.HUB_ALERT_DELAY_SECONDS ?? 60),
+    alertOfflineMinutes: Number(env.HUB_ALERT_OFFLINE_MINUTES ?? 5),
     // Members (by handle) who may open the admin page at /admin,
     // after signing in with SSO in a browser.
     admins: (env.HUB_ADMINS ?? '')
@@ -69,9 +87,11 @@ const json = (res, status, body, extra = {}) => {
   res.end(JSON.stringify(body));
 };
 
-export function startHub(config = loadConfig(), { db = openDb(config.dbPath), fetchImpl } = {}) {
+export async function startHub(config = loadConfig(), { db = openDb(config.dbPath), fetchImpl } = {}) {
   const secret = getSecret(db);
   const sso = makeSso({ db, config, fetchImpl });
+  const alerts = makeAlerts({ db, config, fetchImpl });
+  const seen = makeSeen(db);
 
   // 2026-07-28 traffic: per-request instances; approval forms ride
   // input_required results and come back on the retried call.
@@ -193,7 +213,7 @@ export function startHub(config = loadConfig(), { db = openDb(config.dbPath), fe
     return transport.handleRequest(request, { authInfo });
   }
 
-  const http = createServer(async (req, res) => {
+  const onRequest = async (req, res) => {
     try {
       const url = new URL(req.url, 'http://hub.local');
       if (url.pathname === '/healthz') return json(res, 200, { ok: true });
@@ -220,6 +240,7 @@ export function startHub(config = loadConfig(), { db = openDb(config.dbPath), fe
       const auth = String(req.headers.authorization ?? '');
       const token = auth.toLowerCase().startsWith('bearer ') ? auth.slice(7).trim() : '';
       const member = memberByToken(db, token);
+      if (member) seen(member.handle);
       if (!member) {
         if (isBlocked(ip)) return json(res, 429, { error: 'too many failed logins; wait 10 minutes' }, { 'retry-after': '600' });
         over(failures, ip, 600_000, Infinity);
@@ -280,30 +301,56 @@ export function startHub(config = loadConfig(), { db = openDb(config.dbPath), fe
       if (!res.headersSent) json(res, 500, { error: 'internal error' });
       else res.end();
     }
-  });
+  };
 
-  return new Promise((resolve) => {
-    http.listen(config.port, config.host, () => {
-      const addr = http.address();
-      resolve({
-        url: `http://${config.host}:${addr.port}`,
-        db,
-        close: async () => {
-          clearInterval(sweep);
-          clearInterval(purgeTimer);
-          clearInterval(limitSweep);
-          offAudit();
-          sso.close();
-          for (const w of [...waiters]) w.done(false);
-          for (const s of sessions.values()) await s.transport.close().catch(() => {});
-          sessions.clear();
-          await handler.close();
-          await new Promise((r) => http.close(r));
-          http.closeAllConnections?.();
-        },
-      });
-    });
-  });
+  // HTTPS when a certificate is set; renewed files are picked up within 10 minutes.
+  const tls = !!(config.tlsCert && config.tlsKey);
+  const readTls = () => ({ cert: readFileSync(config.tlsCert), key: readFileSync(config.tlsKey) });
+  const mtimes = () => (tls ? `${statSync(config.tlsCert).mtimeMs}/${statSync(config.tlsKey).mtimeMs}` : '');
+  const main = tls ? createTlsServer(readTls(), onRequest) : createServer(onRequest);
+  let tlsSeen = mtimes();
+  const tlsTimer = tls
+    ? setInterval(() => {
+        try {
+          const m = mtimes();
+          if (m === tlsSeen) return;
+          main.setSecureContext(readTls());
+          tlsSeen = m;
+          console.log('[team-hub] TLS certificate reloaded');
+        } catch (e) {
+          console.error('[team-hub] TLS certificate reload failed:', e?.message ?? e);
+        }
+      }, 10 * 60_000)
+    : null;
+  tlsTimer?.unref();
+  const plain = tls && config.httpPort ? createServer(onRequest) : null;
+  const listen = (srv, port) => new Promise((r, reject) => srv.once('error', reject).listen(port, config.host, () => r(srv.address().port)));
+
+  const port = await listen(main, config.port);
+  const plainPort = plain ? await listen(plain, config.httpPort) : null;
+  return {
+    url: `${tls ? 'https' : 'http'}://${config.host}:${port}`,
+    plainUrl: plainPort ? `http://${config.host}:${plainPort}` : null,
+    db,
+    alerts,
+    close: async () => {
+      clearInterval(sweep);
+      clearInterval(purgeTimer);
+      clearInterval(limitSweep);
+      if (tlsTimer) clearInterval(tlsTimer);
+      offAudit();
+      sso.close();
+      alerts.close();
+      for (const w of [...waiters]) w.done(false);
+      for (const s of sessions.values()) await s.transport.close().catch(() => {});
+      sessions.clear();
+      await handler.close();
+      for (const srv of [main, plain].filter(Boolean)) {
+        await new Promise((r) => srv.close(r));
+        srv.closeAllConnections?.();
+      }
+    },
+  };
 }
 
 if (import.meta.url === pathToFileURL(process.argv[1] ?? '').href) {
