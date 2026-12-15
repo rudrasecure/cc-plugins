@@ -294,8 +294,8 @@ export function makeSso({ db, config, fetchImpl = fetch }) {
 
   // The secret is shown as text: type it into the authenticator app as a
   // "setup key" (time-based). The link opens the app on a phone that reads it.
-  const enrolForm = (id, e, msg = '') =>
-    `${msg ? `<p class="warn">${esc(msg)}</p>` : ''}<p>You are <b>${esc(e.member)}</b>.</p>
+  const enrolForm = (id, e, msg = '', warn = '') =>
+    `${msg ? `<p class="warn">${esc(msg)}</p>` : ''}${warn}<p>You are <b>${esc(e.member)}</b>.</p>
 <p>1. In your authenticator app, add an account by <b>setup key</b> (sometimes "enter a key manually"), time-based, with this key:</p>
 <p class="code">${esc(groupSecret(e.secret))}</p>
 <p>Account name: <b>${esc(`Team hub (${e.member})`)}</b>. On a phone, this link may open the app directly: <a href="${esc(otpauthUri(e.secret, e.member))}">add to authenticator</a>.</p>
@@ -374,10 +374,13 @@ export function makeSso({ db, config, fetchImpl = fetch }) {
 
     // Approval code setup: only after a fresh company sign-in in a browser,
     // so a member's key (or anything holding it) can never set or change it.
-    // Only over https (or on this machine): the page shows the secret.
-    if (path.startsWith('/auth/code') && !isHttps && !/^http:\/\/(127\.0\.0\.1|localhost|\[::1\])(:|\/|$)/.test(publicUrl)) {
+    // Only over https (or on this machine), because the page shows the
+    // secret, unless the admin accepts plain http (HUB_CODE_SETUP_OVER_HTTP=1).
+    const isLoopback = /^http:\/\/(127\.0\.0\.1|localhost|\[::1\])(:|\/|$)/.test(publicUrl);
+    if (path.startsWith('/auth/code') && !isHttps && !isLoopback && !config.codeSetupOverHttp) {
       return page(res, 403, 'Set up your approval code', '<p>Approval codes are set up only over https, because this page shows the code\'s secret. Ask the hub admin to turn on https, or to set your code up with <code>admin code-set</code>.</p>');
     }
+    const httpWarning = isHttps || isLoopback ? '' : '<p class="warn">This hub uses plain http: the key below crosses the network unencrypted. Set it up on the office network you trust (wired if you can), not on guest Wi-Fi or a VPN you don\'t control. If you think it was seen, set it up again: a new key replaces the old one.</p>';
     if (path === '/auth/code' && req.method === 'GET') {
       return page(
         res,
@@ -407,7 +410,7 @@ export function makeSso({ db, config, fetchImpl = fetch }) {
         return page(res, 400, 'Set up your approval code', '<p>This page has expired. <a href="/auth/code">Start again</a>.</p>');
       }
       const step = checkCode(e.secret, body.code, now());
-      if (step == null) return page(res, 400, 'Set up your approval code', enrolForm(body.id, e, 'That code is not right. Check the key you typed and your phone\'s clock, then type the current code.'));
+      if (step == null) return page(res, 400, 'Set up your approval code', enrolForm(body.id, e, 'That code is not right. Check the key you typed and your phone\'s clock, then type the current code.', httpWarning));
       enrols.delete(String(body.id));
       const old = db.prepare('SELECT totp_secret FROM members WHERE handle = ?').get(e.member);
       db.prepare('UPDATE members SET totp_secret = ?, totp_step = ?, totp_fails = 0, totp_recent = 0 WHERE handle = ?').run(e.secret, step, e.member);
@@ -526,7 +529,7 @@ export function makeSso({ db, config, fetchImpl = fetch }) {
         const id = rand();
         const e = { member: m.handle, secret: newSecret(), cookie: l.cookie, csrf: rand(), created: now() };
         enrols.set(id, e);
-        return page(res, 200, 'Set up your approval code', enrolForm(id, e));
+        return page(res, 200, 'Set up your approval code', enrolForm(id, e, '', httpWarning));
       }
       if (isAdmin) {
         if (!(config.admins ?? []).includes(m.handle)) {

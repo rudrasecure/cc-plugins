@@ -166,6 +166,17 @@ test('the code is set up only over https (or on the hub machine)', async () => {
   }
 });
 
+test('HUB_CODE_SETUP_OVER_HTTP lets an office http hub set codes up', async () => {
+  const idp = await fakeIdp();
+  const h = await hubWith(idp, { publicUrl: 'http://10.1.2.3:8787', codeSetupOverHttp: true });
+  try {
+    assert.equal((await fetch(`${h.hub.url}/auth/code`)).status, 200);
+  } finally {
+    h.close();
+    await idp.close();
+  }
+});
+
 test('HUB_REQUIRE_APPROVAL_CODE: a member without a code is told where to set one up', async () => {
   const h = await hubWith(null, { requireApprovalCode: true });
   try {

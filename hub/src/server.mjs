@@ -53,6 +53,9 @@ export function loadConfig(env = process.env) {
     // Approval codes for everyone: sending an answer or a decline reason
     // needs a code from the member's authenticator app (src/totp.mjs). Off:
     // only members who set one up need it.
+    // Let members set up approval codes over plain http (the setup page
+    // shows the secret). Off: only over https or on the hub's own machine.
+    codeSetupOverHttp: ['1', 'true', 'yes'].includes(String(env.HUB_CODE_SETUP_OVER_HTTP ?? '').toLowerCase()),
     requireApprovalCode: ['1', 'true', 'yes'].includes(String(env.HUB_REQUIRE_APPROVAL_CODE ?? '').toLowerCase()),
     // HTTPS: the certificate chain and key files (PEM). The hub then serves
     // https on HUB_PORT, and reloads the files when they change (renewals).
