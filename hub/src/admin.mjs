@@ -160,7 +160,7 @@ switch (cmd) {
   }
   case 'code-reset': {
     const h = member(args[0]);
-    db.prepare('UPDATE members SET totp_secret = NULL, totp_step = -1 WHERE handle = ?').run(h);
+    db.prepare('UPDATE members SET totp_secret = NULL, totp_step = -1, totp_fails = 0, totp_recent = 0 WHERE handle = ?').run(h);
     audit(db, 'admin', 'approval_code.reset', null, { handle: h });
     console.log(`Removed ${h}'s approval code. They set a new one at <hub>/auth/code (with HUB_REQUIRE_APPROVAL_CODE=1 they cannot send until then).`);
     break;
@@ -168,7 +168,7 @@ switch (cmd) {
   case 'code-set': {
     const h = member(args[0]);
     const secret = newSecret();
-    db.prepare('UPDATE members SET totp_secret = ?, totp_step = -1 WHERE handle = ?').run(secret, h);
+    db.prepare('UPDATE members SET totp_secret = ?, totp_step = -1, totp_fails = 0, totp_recent = 0 WHERE handle = ?').run(secret, h);
     audit(db, 'admin', 'approval_code.set', null, { handle: h, via: 'admin' });
     console.log(`Approval code key for ${h} (shown once; give it to them privately, for their authenticator app as a time-based setup key):\n${groupSecret(secret)}\n${otpauthUri(secret, h)}`);
     break;

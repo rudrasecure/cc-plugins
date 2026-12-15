@@ -65,10 +65,13 @@ const refuse = (message, reason) => {
 };
 export const isGateError = (e) => e instanceof GateError;
 
-// Wrong approval codes per member: after CODE_MAX_FAILS in 10 minutes the
-// member waits (a 6-digit code must not be guessable by retrying).
+// Wrong approval codes per member, kept in the database: after
+// CODE_MAX_FAILS in 10 minutes the member waits 10 minutes, and after
+// CODE_MAX_TOTAL since their last right code the code is locked until they set
+// it up again (or an admin resets it). So a stolen key gets at most
+// CODE_MAX_TOTAL guesses at a 6-digit code, ever.
 export const CODE_MAX_FAILS = 5;
-const codeFailsByDb = new WeakMap(); // db -> Map(member -> { n, since })
+export const CODE_MAX_TOTAL = 20;
 
 // Refuse text that holds a near-certain secret. Nothing is used up: the
 // member (or their agent) takes the secret out and tries again.
@@ -129,35 +132,34 @@ export function makeGate({ db, secret, member, config }) {
   // Anything that sends the member's words to the asker (an answer, a note,
   // a decline reason) needs a code from their authenticator app, once they
   // have set one up, or for everyone with HUB_REQUIRE_APPROVAL_CODE=1. A
-  // member's key alone then cannot send in their name.
+  // member's key alone then cannot send an answer or a decline reason.
   const setupUrl = () => `${String(config.publicUrl ?? '').replace(/\/$/, '')}/auth/code`;
   function codeNeeded() {
     const row = db.prepare('SELECT totp_secret FROM members WHERE handle = ?').get(me);
     return !!row?.totp_secret || !!config.requireApprovalCode;
   }
   function proveCode(code, requestId) {
-    if (!codeFailsByDb.has(db)) codeFailsByDb.set(db, new Map());
-    const codeFails = codeFailsByDb.get(db);
-    const row = db.prepare('SELECT totp_secret, totp_step FROM members WHERE handle = ?').get(me);
+    const row = db.prepare('SELECT totp_secret, totp_step, totp_fails, totp_recent, totp_window FROM members WHERE handle = ?').get(me);
     if (!row?.totp_secret) {
-      if (!config.requireApprovalCode) return false;
-      refuse(`This hub needs an approval code to send in your name, and you have not set one up. Set it up in a browser: ${setupUrl()} . Nothing was sent.`, 'code_setup');
+      if (!config.requireApprovalCode) return { coded: false, failures: 0 };
+      refuse(`This hub needs an approval code to send answers and decline reasons, and you have not set one up. Set it up in a browser: ${setupUrl()} . Nothing was sent.`, 'code_setup');
     }
     if (code == null || String(code).trim() === '') refuse('Type the 6-digit code from your authenticator app to send this. Nothing was sent.', 'code_required');
     const t = now();
-    let f = codeFails.get(me);
-    if (f && t - f.since > 600_000) (codeFails.delete(me), (f = undefined));
-    if (f && f.n >= CODE_MAX_FAILS) refuse('Too many wrong codes. Wait 10 minutes. Nothing was sent.', 'code_locked');
+    if (row.totp_fails >= CODE_MAX_TOTAL) {
+      refuse(`Your approval code is locked after ${row.totp_fails} wrong codes. Set it up again in a browser (${setupUrl()}) or ask the hub admin. If you did not type those codes, tell the admin: someone may have your hub key. Nothing was sent.`, 'code_locked');
+    }
+    const inWindow = t - row.totp_window < 600_000;
+    if (inWindow && row.totp_recent >= CODE_MAX_FAILS) refuse('Too many wrong codes. Wait 10 minutes. Nothing was sent.', 'code_locked');
     const step = checkCode(row.totp_secret, code, t, row.totp_step);
-    const used = step != null && db.prepare('UPDATE members SET totp_step = ? WHERE handle = ? AND totp_step < ?').run(step, me, step).changes === 1;
+    const used = step != null && db.prepare('UPDATE members SET totp_step = ?, totp_fails = 0, totp_recent = 0 WHERE handle = ? AND totp_step < ?').run(step, me, step).changes === 1;
     if (!used) {
-      if (!f) codeFails.set(me, (f = { n: 0, since: t }));
-      f.n += 1;
-      audit(db, me, 'approval_code.failed', requestId ?? null, { n: f.n });
+      db.prepare('UPDATE members SET totp_fails = totp_fails + 1, totp_recent = ?, totp_window = ? WHERE handle = ?').run(inWindow ? row.totp_recent + 1 : 1, inWindow ? row.totp_window : t, me);
+      audit(db, me, 'approval_code.failed', requestId ?? null, { fails: row.totp_fails + 1 });
       refuse('That code is wrong or already used. Type the current code from your authenticator app. Nothing was sent.', 'code_wrong');
     }
-    codeFails.delete(me);
-    return true;
+    // Wrong codes since the last right one: the member is told, in case they were not theirs.
+    return { coded: true, failures: row.totp_fails };
   }
 
   function myRequest(id) {
@@ -405,7 +407,7 @@ export function makeGate({ db, secret, member, config }) {
     }
     if (decision === 'decline') {
       const why = oneLine(clean(reason ?? '').text).slice(0, 300) || null;
-      const coded = why ? proveCode(code, r.id) : false;
+      const { coded, failures } = why ? proveCode(code, r.id) : { coded: false, failures: 0 };
       tx(db, () => {
         consume(a.id, 'declined', null);
         const u = db
@@ -414,7 +416,7 @@ export function makeGate({ db, secret, member, config }) {
         if (u.changes !== 1) refuse('This question is no longer pending.');
         audit(db, me, 'request.declined', r.id, { stage: 'review', approval: a.id, reason_sha: why ? sha256(why) : null, coded });
       });
-      return { outcome: 'declined', request: r, reason: why };
+      return { outcome: 'declined', request: r, reason: why, codeFailures: failures };
     }
     tx(db, () => {
       consume(a.id, 'approved', a.shown_text);
@@ -448,7 +450,7 @@ export function makeGate({ db, secret, member, config }) {
     }
     if (decision === 'decline') {
       const why = oneLine(clean(reason ?? '').text).slice(0, 300) || null;
-      const coded = why ? proveCode(code, r.id) : false;
+      const { coded, failures } = why ? proveCode(code, r.id) : { coded: false, failures: 0 };
       tx(db, () => {
         consume(a.id, 'declined', null);
         const u = db
@@ -457,7 +459,7 @@ export function makeGate({ db, secret, member, config }) {
         if (u.changes !== 1) refuse('This question is no longer accepted.');
         audit(db, me, 'request.declined', r.id, { stage: 'answer', approval: a.id, reason_sha: why ? sha256(why) : null, coded });
       });
-      return { outcome: 'declined', request: r, reason: why };
+      return { outcome: 'declined', request: r, reason: why, codeFailures: failures };
     }
     // The text delivered is the text the human saw, or the text the human
     // typed; never what the agent or the caller sends on the second step.
@@ -469,7 +471,7 @@ export function makeGate({ db, secret, member, config }) {
     const base = edited ? typed : a.shown_text;
     const finalText = (noteText ? `${base}\n\nNote from ${me}:\n${noteText}` : base).slice(0, MAX_BODY + MAX_NOTE + 64);
     noSecrets(finalText, 'The answer');
-    const coded = proveCode(code, r.id);
+    const { coded, failures } = proveCode(code, r.id);
     tx(db, () => {
       consume(a.id, 'approved', finalText, edited || !!noteText);
       const u = db
@@ -479,7 +481,7 @@ export function makeGate({ db, secret, member, config }) {
       // The audit log is append-only and kept for good, so it holds hashes, not the text.
       audit(db, me, 'request.answered', r.id, { approval: a.id, edited, noted: !!noteText, coded, shown_sha: a.shown_sha, sent_sha: sha256(finalText) });
     });
-    return { outcome: 'answered', request: r, text: finalText, edited: edited || !!noteText, noted: !!noteText };
+    return { outcome: 'answered', request: r, text: finalText, edited: edited || !!noteText, noted: !!noteText, codeFailures: failures };
   }
 
   // The latest draft for each accepted question that has no answer yet.

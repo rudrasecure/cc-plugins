@@ -374,12 +374,16 @@ export function makeSso({ db, config, fetchImpl = fetch }) {
 
     // Approval code setup: only after a fresh company sign-in in a browser,
     // so a member's key (or anything holding it) can never set or change it.
+    // Only over https (or on this machine): the page shows the secret.
+    if (path.startsWith('/auth/code') && !isHttps && !/^http:\/\/(127\.0\.0\.1|localhost|\[::1\])(:|\/|$)/.test(publicUrl)) {
+      return page(res, 403, 'Set up your approval code', '<p>Approval codes are set up only over https, because this page shows the code\'s secret. Ask the hub admin to turn on https, or to set your code up with <code>admin code-set</code>.</p>');
+    }
     if (path === '/auth/code' && req.method === 'GET') {
       return page(
         res,
         200,
         'Set up your approval code',
-        `<p>With an approval code, sending an answer (or a decline reason) in your name needs a 6-digit code from an authenticator app on your phone, so your hub key alone cannot send for you.</p>
+        `<p>With an approval code, sending an answer (or a decline reason) in your name needs a 6-digit code from an authenticator app on your phone, so your hub key alone cannot send answers for you. (It can still ask questions as you; you confirm those in Claude Code.)</p>
 <p>You need an authenticator app (Google Authenticator, Microsoft Authenticator, Zoho OneAuth, 1Password, …). Setting up again replaces your old code.</p>
 <p><a id="continue" href="/auth/code/login">Continue to your company sign-in</a></p>`
       );
@@ -406,7 +410,7 @@ export function makeSso({ db, config, fetchImpl = fetch }) {
       if (step == null) return page(res, 400, 'Set up your approval code', enrolForm(body.id, e, 'That code is not right. Check the key you typed and your phone\'s clock, then type the current code.'));
       enrols.delete(String(body.id));
       const old = db.prepare('SELECT totp_secret FROM members WHERE handle = ?').get(e.member);
-      db.prepare('UPDATE members SET totp_secret = ?, totp_step = ? WHERE handle = ?').run(e.secret, step, e.member);
+      db.prepare('UPDATE members SET totp_secret = ?, totp_step = ?, totp_fails = 0, totp_recent = 0 WHERE handle = ?').run(e.secret, step, e.member);
       audit(db, e.member, 'approval_code.set', null, { replaced: !!old?.totp_secret, via: 'sso' });
       return page(
         res,

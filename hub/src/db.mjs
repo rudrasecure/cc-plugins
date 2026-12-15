@@ -206,6 +206,11 @@ function migrate(db) {
   // (or by an admin on the hub's own machine), never with a member's key.
   if (!mcols.includes('totp_secret')) db.exec('ALTER TABLE members ADD COLUMN totp_secret TEXT');
   if (!mcols.includes('totp_step')) db.exec('ALTER TABLE members ADD COLUMN totp_step INTEGER NOT NULL DEFAULT -1');
+  // Wrong codes, kept across restarts: since the last right code (a hard
+  // cap), and in the current 10-minute window (a short lock).
+  if (!mcols.includes('totp_fails')) db.exec('ALTER TABLE members ADD COLUMN totp_fails INTEGER NOT NULL DEFAULT 0');
+  if (!mcols.includes('totp_recent')) db.exec('ALTER TABLE members ADD COLUMN totp_recent INTEGER NOT NULL DEFAULT 0');
+  if (!mcols.includes('totp_window')) db.exec('ALTER TABLE members ADD COLUMN totp_window INTEGER NOT NULL DEFAULT 0');
   // Offline alerts: when the member last called the hub, and their id in the
   // team chat (for an @mention).
   if (!mcols.includes('last_seen')) db.exec('ALTER TABLE members ADD COLUMN last_seen INTEGER');

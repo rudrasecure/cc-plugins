@@ -476,6 +476,34 @@ test('with an approval code, Accept asks for the code and sends with it; a wrong
   expect(seen.prompts.join('\n')).not.toMatch(/123456|654321/)
 })
 
+test('with an approval code, a decline reason needs the code; Cancel sends nothing and says so', OPTIONS, async ($, on) => {
+  const hub = fakeHub()
+  const answer = hub.answer
+  hub.answer = (path, body) =>
+    path === '/requests/req_1/review/finish' && body.decision === 'decline' && body.reason && !body.code
+      ? { __status: 409, error: 'Type the 6-digit code.', reason: 'code_required' }
+      : answer(path, body)
+  const seen = stubEngine(on, hub, { typing: '', answers: ['Decline', 'Busy right now', 'Cancel'] })
+  await $.session.start(CHAT)
+  for (let i = 0; i < 3; i++) await seen.clock.advance(1)
+  expect(finishes(hub, '/requests/req_1/review/finish').map(c => c.body.decision)).toEqual(['decline'])
+  expect(seen.logs.join('\n')).toMatch(/nothing sent: no approval code was given/)
+})
+
+test('after wrong codes, a right one warns the member', OPTIONS, async ($, on) => {
+  const hub = fakeHub()
+  hub.inbox.incoming.shift()
+  const answer = hub.answer
+  hub.answer = (path, body) => {
+    const r = answer(path, body) as Record<string, unknown>
+    return path === '/requests/req_2/answer/finish' && body.decision === 'send' ? { ...r, codeFailures: 3 } : r
+  }
+  const seen = stubEngine(on, hub, { typing: '', answers: ['Accept'] })
+  await $.session.start(CHAT)
+  for (let i = 0; i < 3; i++) await seen.clock.advance(1)
+  expect(seen.logs.join('\n')).toMatch(/3 wrong approval codes were tried before this one/)
+})
+
 test('with an approval code, cancelling the code sends nothing and parks the draft', OPTIONS, async ($, on) => {
   const hub = codeHub()
   const seen = stubEngine(on, hub, { typing: 'x', answers: ['Accept', 'Cancel'] })

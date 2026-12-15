@@ -83,9 +83,10 @@ Moving a member from a token to a key file:
 3. Member: `/plugin configure team-hub@rudra-cc-plugins` and clear the token field.
 4. When everyone has moved: `HUB_REQUIRE_ACCESS_TOKENS=1` and restart the hub.
 
-5. **Approval codes.** Each member sets one up at `<hub>/auth/code`, after a company sign-in in a browser; `HUB_REQUIRE_APPROVAL_CODE=1` makes it required for everyone. Then sending an answer, a note or a decline reason also needs the current 6-digit code from an authenticator app on the member's phone. The key, the token, a script and the agent have none of it. Claude Code asks for the code in its own dialog when the member accepts; it is not added to the conversation, and the agent is told never to ask for it. Details in [`hub/README.md`](../hub/README.md#approval-codes).
+5. **Approval codes.** Each member sets one up at `<hub>/auth/code`, after a company sign-in in a browser (only over https, since the page shows the secret); `HUB_REQUIRE_APPROVAL_CODE=1` makes it required for everyone. Then sending an answer, a note or a decline reason also needs the current 6-digit code from an authenticator app on the member's phone. The key, the token, a script and the agent have none of it. Claude Code asks for the code in its own dialog when the member accepts; it is not added to the conversation, and the agent is told never to ask for it. Details in [`hub/README.md`](../hub/README.md#approval-codes).
 
-Steps 1–4 **narrow** the gap; step 5 **closes it for sending**. What stays open:
+Steps 1–4 **narrow** the gap; step 5 **closes it for answers and decline reasons**. What stays open:
+- `ask_teammate` still needs only the key: code holding it can send new questions as the member. The recipient sees who asked and must accept; the per-hour and per-pair limits cap it.
 - Accepting a question, Reject and Later need only the key: they send nothing, and the question reaches the agent only through its own fenced tool.
 - Code running as the member could catch a code as it is typed and use it first, or show a fake dialog to get one. Each code works once and for about a minute, so this needs a live attack on that machine at that moment.
 - Over plain http, keys and the admin's sign-in cookie can be read on the network. Run the hub on https (hub README, "HTTPS on an office network").

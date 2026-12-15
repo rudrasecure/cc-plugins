@@ -1,4 +1,4 @@
-// Approval codes (a member's key alone cannot send in their name), the
+// Approval codes (a member's key alone cannot send an answer for them), the
 // browser-only setup, offline alerts to the team chat, and HTTPS.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
@@ -9,7 +9,7 @@ import { join } from 'node:path';
 import { Client, StreamableHTTPClientTransport } from '@modelcontextprotocol/client';
 import { tmp, fakeIdp, hubWith, browser, continueLink, field } from './helpers.mjs';
 import { STEP_MS, codeAt } from '../src/totp.mjs';
-import { CODE_MAX_FAILS } from '../src/gate.mjs';
+import { CODE_MAX_FAILS, CODE_MAX_TOTAL } from '../src/gate.mjs';
 import { alertBody } from '../src/alerts.mjs';
 
 const step = () => Math.floor(Date.now() / STEP_MS);
@@ -125,8 +125,21 @@ test('wrong codes lock the member out for a while; the code is never set with a 
       const bad = String((Number(codeAt(secret, step())) + 1 + i) % 1_000_000).padStart(6, '0');
       await h.api('alice', 'POST', `/requests/${id}/answer/finish`, { state: s.body.state, decision: 'send', code: bad });
     }
-    const r = await h.api('alice', 'POST', `/requests/${id}/answer/finish`, { state: s.body.state, decision: 'send', code: codeAt(secret, step()) });
+    let r = await h.api('alice', 'POST', `/requests/${id}/answer/finish`, { state: s.body.state, decision: 'send', code: codeAt(secret, step()) });
     assert.equal(r.body.reason, 'code_locked');
+    // The lock is in the database (a restart does not lift it). After it, a
+    // right code works and says how many wrong ones came first.
+    h.db.prepare("UPDATE members SET totp_window = totp_window - 600000 WHERE handle = 'alice'").run();
+    r = await h.api('alice', 'POST', `/requests/${id}/answer/finish`, { state: s.body.state, decision: 'send', code: codeAt(secret, step() + 1) });
+    assert.equal(r.body.outcome, 'answered');
+    assert.equal(r.body.codeFailures, CODE_MAX_FAILS);
+    // Past the total cap the code is locked until it is set up again.
+    h.db.prepare(`UPDATE members SET totp_fails = ${CODE_MAX_TOTAL} WHERE handle = 'alice'`).run();
+    const id2 = await accepted(h);
+    const s2 = await h.api('alice', 'POST', `/requests/${id2}/answer/start`, { draft: 'x' });
+    r = await h.api('alice', 'POST', `/requests/${id2}/answer/finish`, { state: s2.body.state, decision: 'send', code: codeAt(secret, step() + 1) });
+    assert.equal(r.body.reason, 'code_locked');
+    assert.match(r.body.error, /someone may have your hub key/);
     // The setup pages take no bearer token, and a confirm without the browser's sign-in fails.
     const forged = await fetch(`${h.hub.url}/auth/code/confirm`, {
       method: 'POST',
@@ -134,6 +147,19 @@ test('wrong codes lock the member out for a while; the code is never set with a 
       body: 'id=x&csrf=y&code=123456',
     });
     assert.equal(forged.status, 400);
+  } finally {
+    h.close();
+    await idp.close();
+  }
+});
+
+test('the code is set up only over https (or on the hub machine)', async () => {
+  const idp = await fakeIdp();
+  const h = await hubWith(idp, { publicUrl: 'http://10.1.2.3:8787' });
+  try {
+    const r = await fetch(`${h.hub.url}/auth/code`);
+    assert.equal(r.status, 403);
+    assert.match(await r.text(), /only over https/);
   } finally {
     h.close();
     await idp.close();
@@ -202,6 +228,10 @@ test('offline alert: once, after the delay, naming only the sender; not for a me
     await ask(h, 'bob', 'alice');
     assert.equal(await h.hub.alerts.sweep(), 0);
     assert.equal(got.length, 1);
+    // alice leaves: the same question is alerted on a later sweep.
+    h.db.prepare("UPDATE members SET last_seen = last_seen - 360000 WHERE handle = 'alice'").run();
+    assert.equal(await h.hub.alerts.sweep(), 1);
+    assert.match(got[1].content, /^alice: bob sent you a question/);
   } finally {
     h.close();
     await new Promise((r) => chat.close(r));

@@ -216,7 +216,7 @@ async function hubReviewStart($: EngineInterface, cfg: HubConfig, id: string) {
   )
 }
 async function hubReviewFinish($: EngineInterface, cfg: HubConfig, id: string, state: string, decision: 'accept' | 'decline', reason: string, code?: string) {
-  return hubCall<{ outcome: string }>($, cfg, 'POST', req(id, 'review/finish'), { state, decision, reason, ...(code ? { code } : {}) })
+  return hubCall<{ outcome: string; codeFailures?: number }>($, cfg, 'POST', req(id, 'review/finish'), { state, decision, reason, ...(code ? { code } : {}) })
 }
 async function hubAnswerStart($: EngineInterface, cfg: HubConfig, id: string, draft?: string) {
   return hubCall<{ state: string; draft: string; flags: string[] }>($, cfg, 'POST', req(id, 'answer/start'), draft === undefined ? {} : { draft })
@@ -225,9 +225,18 @@ async function hubAnswerStart($: EngineInterface, cfg: HubConfig, id: string, dr
 async function hubAnswerFinish(
   $: EngineInterface, cfg: HubConfig, id: string, state: string, decision: 'send' | 'decline' | 'reject', replacement: string, reason: string, note = '', code?: string,
 ) {
-  return hubCall<{ outcome: string; text: string | null }>($, cfg, 'POST', req(id, 'answer/finish'), {
+  return hubCall<{ outcome: string; text: string | null; codeFailures?: number }>($, cfg, 'POST', req(id, 'answer/finish'), {
     state, decision, replacement, reason, ...(note ? { note } : {}), ...(code ? { code } : {}),
   })
+}
+
+// Wrong approval codes tried since the member's last right one: if they did
+// not type them, someone else may hold their hub key.
+function warnCodeFailures($: EngineInterface, n: number | undefined): void {
+  if (!n) return
+  const text = `team hub: ${n} wrong approval code${n === 1 ? ' was' : 's were'} tried before this one. If that was not you, tell the hub admin: someone may have your hub key.`
+  $.ui.log(text)
+  $.ui.toast(text)
 }
 
 // Approval codes: when the hub wants the member's code (to send an answer or
@@ -740,6 +749,7 @@ async function finishReview($: EngineInterface, cfg: HubConfig, item: ReviewItem
       return q.body === item.body && q.subject === item.subject ? q.state : null
     },
   )
+  warnCodeFailures($, res.codeFailures)
   await poll($, cfg, { quiet: true })
   if (res.outcome === 'accepted') {
     $.ui.log(`team hub: you accepted ${item.from}'s question`)
@@ -811,6 +821,7 @@ async function finishAnswer(
       return d.draft === item.draft ? d.state : null
     },
   )
+  warnCodeFailures($, res.codeFailures)
   await poll($, cfg, { quiet: true })
   if (res.outcome === 'parked') {
     $.ui.log(`team hub: nothing sent to ${item.from}; the draft waits in /hub`)
@@ -948,7 +959,8 @@ async function offerInChat($: EngineInterface, cfg: HubConfig): Promise<void> {
   } catch (e) {
     putOff.add(`${offer.kind}:${offer.id}`)
     // Another session got there first, or it expired: drop it quietly.
-    if (e instanceof HubError && e.status === 409) await poll($, cfg, { quiet: true })
+    if (e instanceof HubError && e.reason === NO_CODE) $.ui.log(`team hub: nothing sent: ${e.message}. It waits in /hub.`)
+    else if (e instanceof HubError && e.status === 409) await poll($, cfg, { quiet: true })
     else $.ui.toast(`team hub: ${errorText(e)}`)
   } finally {
     asking = false

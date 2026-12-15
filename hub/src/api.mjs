@@ -64,7 +64,7 @@ export async function handleApi(req, url, { db, secret, member, config }) {
       }
       if (kind === 'review') {
         const res = gate.finishReview(id, str(body.state), { decision: str(body.decision), reason: str(body.reason), code: str(body.code) });
-        return [200, { outcome: res.outcome, reason: res.reason ?? null }];
+        return [200, { outcome: res.outcome, reason: res.reason ?? null, codeFailures: res.codeFailures ?? 0 }];
       }
       if (step === 'start') {
         const parked = gate.parkedDrafts().find((p) => p.request_id === id);
@@ -78,7 +78,7 @@ export async function handleApi(req, url, { db, secret, member, config }) {
         note: str(body.note),
         code: str(body.code),
       });
-      return [200, { outcome: res.outcome, text: res.text ?? null, edited: res.edited ?? false }];
+      return [200, { outcome: res.outcome, text: res.text ?? null, edited: res.edited ?? false, codeFailures: res.codeFailures ?? 0 }];
     }
     return [404, { error: 'not found' }];
   } catch (e) {

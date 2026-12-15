@@ -93,7 +93,7 @@ describe('step away, come back, clear the queue', () => {
     const open1 = await api('bob', 'POST', `/requests/${ids[0]}/review/start`);
     assert.equal(open1.body.body, 'How do I deploy shop-api?');
     const acc = await api('bob', 'POST', `/requests/${ids[0]}/review/finish`, { state: open1.body.state, decision: 'accept' });
-    assert.deepEqual(acc.body, { outcome: 'accepted', reason: null });
+    assert.deepEqual(acc.body, { outcome: 'accepted', reason: null, codeFailures: 0 });
     assert.equal(row(ids[0]).state, 'accepted');
 
     // Question 3: decline with a reason.
@@ -133,7 +133,7 @@ describe('step away, come back, clear the queue', () => {
       decision: 'send',
       replacement: 'Run deploy.sh from the repo root. Ask me for access.',
     });
-    assert.deepEqual(sent.body, { outcome: 'answered', text: 'Run deploy.sh from the repo root. Ask me for access.', edited: true });
+    assert.deepEqual(sent.body, { outcome: 'answered', text: 'Run deploy.sh from the repo root. Ask me for access.', edited: true, codeFailures: 0 });
     assert.equal(row(ids[0]).answer, 'Run deploy.sh from the repo root. Ask me for access.');
 
     // Question 2, the next day: accept from the pane again.

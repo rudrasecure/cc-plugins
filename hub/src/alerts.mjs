@@ -58,8 +58,9 @@ export function makeAlerts({ db, config, fetchImpl = fetch }) {
     }
   }
 
-  // Questions that waited `delay` and are still pending. Each is looked at
-  // once: if its member is online then, it is theirs to see.
+  // Questions that waited `delay` and are still pending, for members who
+  // are offline now. A question is marked once its alert is sent; until then
+  // it is looked at again on each sweep (its member may leave later).
   async function sweep() {
     if (running) return 0;
     running = true;
@@ -76,7 +77,6 @@ export function makeAlerts({ db, config, fetchImpl = fetch }) {
         .all(t - delay, t - MAX_AGE_MS);
       const byMember = new Map();
       for (const r of rows) {
-        db.prepare('UPDATE requests SET alerted_at = ? WHERE id = ? AND alerted_at IS NULL').run(t, r.id);
         if ((r.last_seen ?? 0) > t - offline) continue; // online: they will see it in Claude Code
         const list = byMember.get(r.recipient) ?? [];
         list.push(r);
@@ -88,7 +88,10 @@ export function makeAlerts({ db, config, fetchImpl = fetch }) {
         const first = list[0];
         const err = await post(alertBody(kind, { chatId: first.chat_id, name: first.display_name || member, from: first.sender, count: list.length }));
         audit(db, 'hub', err ? 'alert.failed' : 'alert.sent', first.id, { to: member, count: list.length, kind, ...(err ? { error: err } : {}) });
-        if (!err) sent += 1;
+        if (!err) {
+          sent += 1;
+          for (const r of list) db.prepare('UPDATE requests SET alerted_at = ? WHERE id = ? AND alerted_at IS NULL').run(t, r.id);
+        }
       }
     } catch (e) {
       console.error('[team-hub] offline alert sweep failed:', e?.message ?? e);
