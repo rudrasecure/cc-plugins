@@ -88,6 +88,19 @@ When the plugin is enabled, Claude Code asks for:
 
 **Safer than the token field: a key file.** Put your key in `~/.config/team-hub/key` (mode 600), typed in your own terminal and not through Claude, and leave the token field empty. The plugin then uses short-lived access tokens: the `scripts/hub-headers` helper for the MCP connection, and the mod for the inbox. With the org's managed settings, the agent's tools are denied that folder. Steps and limits are in [`docs/team-hub-security.md`](../../docs/team-hub-security.md).
 
+**A hub with its own CA (https with a private certificate).** Trust the CA once, then set the hub URL to the `https://` address your admin gives you.
+
+1. Fetch it: `curl -o team-hub-ca.pem http://<hub address>/ca.pem`.
+2. Check it: `openssl x509 -in team-hub-ca.pem -noout -fingerprint -sha256` must print the fingerprint your admin gave you (in chat, not from the hub). If it differs, stop.
+3. Trust it in the system store, which Claude Code and the plugin's scripts (`curl`) both use:
+   - Ubuntu/Debian: `sudo cp team-hub-ca.pem /usr/local/share/ca-certificates/team-hub-ca.crt && sudo update-ca-certificates`
+   - Fedora/RHEL: `sudo cp team-hub-ca.pem /etc/pki/ca-trust/source/anchors/ && sudo update-ca-trust`
+   - macOS: `sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain team-hub-ca.pem`
+   Claude Code also accepts `NODE_EXTRA_CA_CERTS=/path/team-hub-ca.pem` (in your shell, or `env` in `~/.claude/settings.json`), but the scripts need the system store.
+4. Check: `curl https://<hub address>/healthz` prints `{"ok":true}`. Then `/plugin configure team-hub@rudra-cc-plugins` and set the hub URL to the https one, and restart Claude Code.
+
+The CA can only vouch for the hub's own address, so trusting it does not let it pose as other sites.
+
 **Approval code (recommended; your hub may require it).** Your key lets anything that holds it act as you on the hub. An approval code makes sending an answer or a decline reason also need a code from your phone (a key alone can still ask questions as you). On a plain-http hub this works only if the admin allows it, and then do it on the office network you trust. Open `<hub url>/auth/code` in a browser, sign in with your company account, and add the key it shows to an authenticator app (Google Authenticator, Microsoft Authenticator, Zoho OneAuth, 1Password, …) as a time-based setup key. Type the app's current code to turn it on. Lost phone: ask the hub admin to reset it, then set it up again.
 
 **Offline alerts.** If your hub has them, a question that arrives while none of your Claude Code sessions is running is announced in the team chat with an @mention of you. The alert names only who asked, never the subject or the question.

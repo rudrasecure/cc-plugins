@@ -120,6 +120,7 @@ Serve it over HTTPS: either set `HUB_TLS_CERT` and `HUB_TLS_KEY` (below, and "HT
 | `HUB_SSO_KEY_DAYS` | `30` | Life of a key from an SSO sign-in |
 | `HUB_SSO_ONLY` | off | If `1`, admin-issued keys stop working: members must sign in |
 | `HUB_TLS_CERT`, `HUB_TLS_KEY` | empty | PEM certificate chain and key: the hub serves https on `HUB_PORT`. Changed files are picked up within 10 minutes (renewals need no restart) |
+| `HUB_CA_CERT` | empty | A private CA's certificate (PEM), served at `/ca.pem` so members can fetch it and check its fingerprint |
 | `HUB_HTTP_PORT` | empty | With TLS on, also serve plain http on this port, only while members move to the https URL |
 | `HUB_CODE_SETUP_OVER_HTTP` | off | If `1`, members may set up approval codes over plain http. The setup page then sends the code's secret unencrypted: anyone who can read the network at that moment can make that member's codes. Use only on a network you trust, and set codes up again once the hub has https |
 | `HUB_REQUIRE_APPROVAL_CODE` | off | If `1`, every member needs an approval code to send an answer or a decline reason (see "Approval codes"). Off: only members who set one up |
@@ -170,6 +171,26 @@ A hub that only the office reaches can still have a normal, publicly trusted cer
    certbot's timer renews it; the hub picks up the new files by itself.
 4. In `hub.env`: `HUB_TLS_CERT`, `HUB_TLS_KEY`, `HUB_PORT` (the https port), `HUB_HTTP_PORT` (the old plain port, for the move-over), `HUB_PUBLIC_URL=https://teamhub.example.com:<port>`, and `HUB_ALLOWED_HOSTS=teamhub.example.com,<the old address>` (keep the old address listed until the move-over is done, or members still on it get 403). Add the new redirect URI (`HUB_PUBLIC_URL` + `/auth/callback`) at the SSO provider **before** changing `HUB_PUBLIC_URL`.
 5. Members set the plugin's hub URL to the https one. Their keys keep working. When everyone has moved, remove `HUB_HTTP_PORT`.
+
+### HTTPS with your own CA
+
+With no public DNS name, a private CA on the hub's machine works too. Members then trust that CA once.
+
+1. Make the CA and the hub's certificate (EC P-256). Give the CA a **name constraint** so it can only vouch for the hub's address and names: a member who trusts it is not trusting it for any other site.
+   ```
+   # ca.cnf [ext]: basicConstraints = critical, CA:TRUE, pathlen:0
+   #               keyUsage = critical, keyCertSign, cRLSign
+   #               nameConstraints = critical, permitted;IP:10.0.0.5/255.255.255.255, permitted;DNS:hubhost
+   openssl ecparam -name prime256v1 -genkey -noout -out ca.key
+   openssl req -new -x509 -key ca.key -days 3650 -subj "/CN=Team hub private CA" -config ca.cnf -extensions ext -out ca.pem
+   # server.cnf [ext]: subjectAltName = IP:10.0.0.5, DNS:hubhost; extendedKeyUsage = serverAuth
+   openssl ecparam -name prime256v1 -genkey -noout -out server.key
+   openssl req -new -key server.key -subj "/CN=10.0.0.5" -out server.csr
+   openssl x509 -req -in server.csr -CA ca.pem -CAkey ca.key -CAcreateserial -days 825 -extfile server.cnf -extensions ext -out server.pem
+   ```
+   Keep `ca.key` on that machine only (root, mode 600). Renew `server.pem` before it expires; the hub picks it up by itself.
+2. `hub.env`: `HUB_TLS_CERT`, `HUB_TLS_KEY`, `HUB_PORT` (https), `HUB_HTTP_PORT` (plain http, if you keep it), `HUB_CA_CERT=<ca.pem>`.
+3. Members fetch `http://<hub>/ca.pem`, **check its SHA-256 fingerprint against the one the admin gave them another way** (`openssl x509 -in team-hub-ca.pem -noout -fingerprint -sha256`), and add it to their system's trusted certificates (see the plugin README). Then set the hub URL to `https://<hub>:<port>`.
 
 ### Replies to the asking session, consultations, notes
 
