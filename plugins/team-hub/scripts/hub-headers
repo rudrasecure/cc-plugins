@@ -1,0 +1,46 @@
+#!/bin/sh
+# headersHelper for the team hub MCP server.
+#
+# If the member keeps a long-lived hub key in a file (default
+# ~/.config/team-hub/key, or $TEAM_HUB_KEY_FILE), swap it at the hub for a
+# short-lived access token and print it as the Authorization header. The
+# token is cached next to the key until five minutes before it expires.
+#
+# With no key file it prints {} and the static header from the plugin's
+# settings (hub_token) is used, as before.
+#
+# Keep the key where agents cannot read it: see docs/team-hub-security.md in the repo (managed
+# settings deny Read and sandboxed Bash on ~/.config/team-hub).
+set -u
+umask 077
+dir="${HOME}/.config/team-hub"
+key_file="${TEAM_HUB_KEY_FILE:-$dir/key}"
+cache="$dir/access.json"
+
+[ -r "$key_file" ] || { printf '{}\n'; exit 0; }
+url="${CLAUDE_CODE_MCP_SERVER_URL:-}"
+url="${url%/}"
+url="${url%/mcp}"
+[ -n "$url" ] || { printf '{}\n'; exit 0; }
+
+now_ms=$(( $(date +%s) * 1000 ))
+field() { sed -n "s/.*\"$1\":\"\{0,1\}\([^\",}]*\).*/\1/p"; }
+
+# A key file newer than the cache means a new key: get a new token.
+if [ -r "$cache" ] && [ ! "$key_file" -nt "$cache" ]; then
+  tok=$(field token < "$cache")
+  exp=$(field expiresAt < "$cache")
+  case "$exp" in ''|*[!0-9]*) exp=0 ;; esac
+  if [ -n "$tok" ] && [ "$exp" -gt $(( now_ms + 300000 )) ]; then
+    printf '{"Authorization":"Bearer %s"}\n' "$tok"
+    exit 0
+  fi
+fi
+
+key=$(tr -d ' \r\n' < "$key_file")
+# The key goes to curl on stdin (a header file), not on its command line.
+out=$(printf 'Authorization: Bearer %s\n' "$key" | curl -fsS --max-time 8 -X POST -H @- "$url/api/token") || { printf '{}\n'; exit 0; }
+tok=$(printf '%s' "$out" | field token)
+[ -n "$tok" ] || { printf '{}\n'; exit 0; }
+printf '%s\n' "$out" > "$cache.tmp" && mv "$cache.tmp" "$cache"
+printf '{"Authorization":"Bearer %s"}\n' "$tok"

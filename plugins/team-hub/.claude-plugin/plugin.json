@@ -1,0 +1,46 @@
+{
+  "name": "team-hub",
+  "version": "0.6.3",
+  "description": "Share what your agent is working on and ask a teammate's agent a question. Every question and every answer is approved by a human first.",
+  "license": "MIT",
+  "author": {
+    "name": "RudraSecure"
+  },
+  "keywords": [
+    "team",
+    "collaboration",
+    "approval",
+    "mcp"
+  ],
+  "userConfig": {
+    "hub_url": {
+      "type": "string",
+      "title": "Team hub URL",
+      "description": "Base URL of your team hub, without /mcp (for example https://team-hub.example.internal)"
+    },
+    "hub_token": {
+      "type": "string",
+      "title": "Your team hub token",
+      "description": "Personal token from the hub admin (starts with thub_). Leave empty if you keep your key in ~/.config/team-hub/key instead (safer: see docs/team-hub-security.md in rudrasecure/cc-plugins).",
+      "sensitive": true
+    },
+    "default_sharing": {
+      "type": "string",
+      "title": "Default sharing per repository",
+      "description": "full: status drafts and answers from any repository. topics: status shows only project and ask-me-about. off: nothing from a repository until you run /hub share there.",
+      "options": [
+        "full",
+        "topics",
+        "off"
+      ],
+      "default": "full"
+    }
+  },
+  "types": "./types/index.d.ts",
+  "channels": [
+    {
+      "server": "team-hub-channel",
+      "displayName": "Team hub"
+    }
+  ]
+}

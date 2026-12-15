@@ -1,0 +1,11 @@
+{
+  "sandbox": {
+    "enabled": true,
+    "allowUnsandboxedCommands": false,
+    "filesystem": {
+      "denyRead": [
+        "~/.config/team-hub"
+      ]
+    }
+  }
+}

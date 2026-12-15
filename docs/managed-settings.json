@@ -1,0 +1,49 @@
+{
+  "channelsEnabled": true,
+  "allowedChannelPlugins": [
+    {
+      "marketplace": "rudra-cc-plugins",
+      "plugin": "team-hub"
+    }
+  ],
+  "extraKnownMarketplaces": {
+    "rudra-cc-plugins": {
+      "autoUpdate": true,
+      "source": {
+        "source": "github",
+        "repo": "rudrasecure/cc-plugins",
+        "ref": "main"
+      }
+    }
+  },
+  "enabledPlugins": {
+    "team-hub@rudra-cc-plugins": true,
+    "review-pane@rudra-cc-plugins": true,
+    "status-bar@rudra-cc-plugins": true
+  },
+  "prependPlugins": [
+    "team-hub@rudra-cc-plugins",
+    "sec-default@builtin"
+  ],
+  "appendPlugins": [
+    "review-pane@rudra-cc-plugins",
+    "status-bar@rudra-cc-plugins"
+  ],
+  "pluginConfigs": {
+    "cc-plugin-sec-default@builtin": {
+      "options": {
+        "allowManagedModsOnly": true
+      }
+    }
+  },
+  "allowManagedHooksOnly": true,
+  "permissions": {
+    "ask": [
+      "mcp__plugin_team-hub_team-hub__ask_teammate"
+    ],
+    "deny": [
+      "Read(~/.config/team-hub/**)",
+      "Edit(~/.config/team-hub/**)"
+    ]
+  }
+}

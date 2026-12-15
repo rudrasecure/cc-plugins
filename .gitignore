@@ -1,0 +1,9 @@
+node_modules/
+*.db
+*.db-wal
+*.db-shm
+.env
+.DS_Store
+# Written by Claude Code each time it loads a mod: the API and tool types for
+# the build that loaded it.
+.claude-plugin/types/

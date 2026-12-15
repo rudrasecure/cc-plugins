@@ -1,0 +1,61 @@
+{
+  "name": "rudra-cc-plugins",
+  "owner": {
+    "name": "RudraSecure"
+  },
+  "metadata": {
+    "description": "Claude Code plugins: a team hub for agents, a review pane and a status bar",
+    "version": "0.1.0"
+  },
+  "plugins": [
+    {
+      "name": "team-hub",
+      "source": "./plugins/team-hub",
+      "description": "Share what your agent is working on and ask a teammate's agent a question. Every question and every answer is approved by a human first.",
+      "version": "0.6.3",
+      "author": {
+        "name": "RudraSecure"
+      },
+      "keywords": [
+        "team",
+        "collaboration",
+        "approval",
+        "mcp"
+      ],
+      "category": "productivity"
+    },
+    {
+      "name": "review-pane",
+      "source": "./plugins/review-pane",
+      "description": "Side pane showing the files changed in this conversation as diffs; mark lines, comment, and send the comments back to Claude",
+      "version": "0.2.0",
+      "author": {
+        "name": "RudraSecure"
+      },
+      "keywords": [
+        "review",
+        "diff",
+        "pane",
+        "comments",
+        "lsp"
+      ],
+      "category": "development"
+    },
+    {
+      "name": "status-bar",
+      "source": "./plugins/status-bar",
+      "description": "A bar under the prompt: model, git branch, 5-hour and weekly limits, context, CPU and RAM",
+      "version": "0.1.0",
+      "author": {
+        "name": "RudraSecure"
+      },
+      "keywords": [
+        "status",
+        "statusline",
+        "limits",
+        "context"
+      ],
+      "category": "productivity"
+    }
+  ]
+}

@@ -1,0 +1,92 @@
+#!/bin/sh
+# Sign in to the team hub with company SSO and save the key it gives.
+#
+#   hub-login [hub url]      (or set TEAM_HUB_URL)
+#
+# Shows a URL and a code. Open the URL in any browser (this machine or your
+# phone), type the code, sign in with your company account and press
+# Approve. The key is then written to ~/.config/team-hub/key (or
+# $TEAM_HUB_KEY_FILE), readable only by you. The plugin, hub-headers and
+# hub-channel use it from there. It expires (30 days by default): run this
+# again then. The key is never printed. A sign-in waits at most 10 minutes;
+# one refused in the browser ends at once. Ctrl-C cancels it at the hub.
+set -u
+umask 077
+
+url="${1:-${TEAM_HUB_URL:-}}"
+url="${url%/}"
+url="${url%/mcp}"
+[ -n "$url" ] || { echo "usage: hub-login <hub url>  (the same URL as the plugin's hub_url)" >&2; exit 2; }
+dir="${HOME}/.config/team-hub"
+key_file="${TEAM_HUB_KEY_FILE:-$dir/key}"
+label=$(printf '%s' "${TEAM_HUB_DEVICE:-$(hostname 2>/dev/null || echo device)}" | tr -cd 'A-Za-z0-9 ._@()-' | cut -c1-60)
+
+field() { sed -n "s/.*\"$1\":\"\{0,1\}\([^\",}]*\).*/\1/p"; }
+text() { sed -n "s/.*\"$1\":\"\([^\"]*\)\".*/\1/p"; }
+
+out=$(printf '{"label":"%s"}' "$label" | curl -sS --max-time 15 -H 'content-type: application/json' --data-binary @- "$url/auth/device/start") ||
+  { echo "Could not reach the hub at $url." >&2; exit 1; }
+dc=$(printf '%s' "$out" | field device_code)
+if [ -z "$dc" ]; then
+  why=$(printf '%s' "$out" | text error_description)
+  echo "The hub refused to start a sign-in: ${why:-$out}" >&2
+  exit 1
+fi
+uc=$(printf '%s' "$out" | field user_code)
+vu=$(printf '%s' "$out" | field verification_uri)
+iv=$(printf '%s' "$out" | field interval)
+ttl=$(printf '%s' "$out" | field expires_in)
+case "$iv" in ''|*[!0-9]*) iv=5 ;; esac
+case "$ttl" in ''|*[!0-9]*) ttl=600 ;; esac
+
+# Its own process id, so /hub login --restart can stop this run.
+echo "Pid:   $$"
+echo "Open:  $vu"
+echo "Code:  $uc"
+echo "Sign in with your company account there, check the code matches, and press Approve."
+
+# Stopped (Ctrl-C, or /hub login --restart): tell the hub, so the code dies
+# with this run instead of waiting out its time.
+sp=""
+cancel() {
+  trap - INT TERM HUP
+  [ -n "$sp" ] && kill "$sp" 2>/dev/null
+  printf '{"device_code":"%s"}' "$dc" | curl -sS --max-time 5 -o /dev/null -H 'content-type: application/json' --data-binary @- "$url/auth/device/cancel" 2>/dev/null
+  echo "The sign-in was cancelled." >&2
+  exit 130
+}
+trap cancel INT TERM HUP
+
+deadline=$(( $(date +%s) + ttl ))
+while [ "$(date +%s)" -lt "$deadline" ]; do
+  # In the background, so a stop is handled at once, not after the sleep.
+  sleep "$iv" & sp=$!
+  wait "$sp"
+  sp=""
+  # The device code goes to curl on stdin, not on its command line.
+  r=$(printf '{"device_code":"%s"}' "$dc" | curl -sS --max-time 15 -H 'content-type: application/json' --data-binary @- "$url/auth/device/token") || continue
+  case "$r" in
+    *'"key":"'*)
+      key=$(printf '%s' "$r" | field key)
+      member=$(printf '%s' "$r" | field member)
+      exp=$(printf '%s' "$r" | field expiresAt)
+      mkdir -p "$(dirname "$key_file")" && chmod 700 "$(dirname "$key_file")" 2>/dev/null
+      printf '%s\n' "$key" > "$key_file.tmp" && chmod 600 "$key_file.tmp" && mv "$key_file.tmp" "$key_file" ||
+        { echo "Could not write $key_file." >&2; exit 1; }
+      rm -f "$dir/access.json"
+      until=""
+      case "$exp" in ''|*[!0-9]*) ;; *) until=$(date -d "@$((exp / 1000))" '+%Y-%m-%d' 2>/dev/null || date -r "$((exp / 1000))" '+%Y-%m-%d' 2>/dev/null) ;; esac
+      echo "Signed in as $member. Key saved to $key_file${until:+, valid until $until}."
+      exit 0 ;;
+    *authorization_pending*) ;;
+    *slow_down*) iv=$((iv + 5)) ;;
+    *access_denied*)
+      why=$(printf '%s' "$r" | text error_description)
+      echo "The sign-in did not go through: ${why:-it was cancelled in the browser}. Run hub-login again." >&2
+      exit 1 ;;
+    *expired_token*) echo "The sign-in expired. Run hub-login again." >&2; exit 1 ;;
+    *) echo "Unexpected answer from the hub: $r" >&2; exit 1 ;;
+  esac
+done
+echo "The sign-in expired. Run hub-login again." >&2
+exit 1

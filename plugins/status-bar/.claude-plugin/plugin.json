@@ -1,0 +1,8 @@
+{
+  "name": "status-bar",
+  "version": "0.1.0",
+  "description": "A bar under the prompt: model, git branch, 5-hour and weekly limits, context, CPU and RAM",
+  "types": "./types/index.d.ts",
+  "author": { "name": "Rudra Secure" },
+  "license": "MIT"
+}

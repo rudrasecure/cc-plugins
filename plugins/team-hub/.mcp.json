@@ -1,0 +1,20 @@
+{
+  "mcpServers": {
+    "team-hub": {
+      "type": "http",
+      "url": "${user_config.hub_url}/mcp",
+      "headers": {
+        "Authorization": "Bearer ${user_config.hub_token}"
+      },
+      "headersHelper": "${CLAUDE_PLUGIN_ROOT}/scripts/hub-headers"
+    },
+    "team-hub-channel": {
+      "type": "stdio",
+      "command": "${CLAUDE_PLUGIN_ROOT}/scripts/hub-channel",
+      "env": {
+        "TEAM_HUB_URL": "${user_config.hub_url}",
+        "TEAM_HUB_TOKEN": "${user_config.hub_token}"
+      }
+    }
+  }
+}

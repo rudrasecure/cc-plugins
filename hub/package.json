@@ -1,0 +1,21 @@
+{
+  "name": "team-hub",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Team hub: status board, question queue, approval records and audit log for Claude Code agents",
+  "type": "module",
+  "license": "MIT",
+  "engines": { "node": ">=24" },
+  "scripts": {
+    "start": "node src/server.mjs",
+    "admin": "node src/admin.mjs",
+    "test": "node --test test/*.test.mjs"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/server": "2.5.0",
+    "zod": "^4.2.0"
+  },
+  "devDependencies": {
+    "@modelcontextprotocol/client": "2.5.0"
+  }
+}

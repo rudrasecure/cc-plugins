@@ -1,0 +1,82 @@
+#!/bin/sh
+# team-hub channel: a tiny stdio MCP server that wakes the session when
+# something happens for this member at the hub (a question to them, or a
+# result on one they sent).
+#
+# It long-polls GET /api/events, which answers only "something changed".
+# The event it sends carries no id, name or text: the team-hub mod catches
+# it, reads the inbox with the member's own token, and shows the question in
+# the chat for Accept / Decline. The model never sees a question before the
+# member accepts it, even if the mod is not loaded, because there is nothing
+# in the event to see.
+#
+# Declares only the claude/channel capability: no tools, and no permission
+# relay, so nothing can be approved through this channel.
+#
+# Sessions opt in with: claude --channels plugin:team-hub@rudra-cc-plugins
+# Without the flag the server still runs, and the mod's own timer poll is
+# the delivery path, as before.
+set -u
+umask 077
+
+url="${TEAM_HUB_URL:-}"
+url="${url%/}"
+url="${url%/mcp}"
+here=$(dirname "$0")
+main_pid=$$
+
+say() { printf '%s\n' "$1"; }
+
+# The Authorization header: an access token swapped from the key file by
+# hub-headers when there is one, else the token from the plugin's settings.
+bearer() {
+  h=$(CLAUDE_CODE_MCP_SERVER_URL="$url/mcp" "$here/hub-headers" 2>/dev/null)
+  tok=$(printf '%s' "$h" | sed -n 's/.*"Bearer \([^"]*\)".*/\1/p')
+  [ -n "$tok" ] || tok="${TEAM_HUB_TOKEN:-}"
+  printf '%s' "$tok"
+}
+
+poll() {
+  cursor=""
+  backoff=5
+  while kill -0 "$main_pid" 2>/dev/null; do
+    tok=$(bearer)
+    # Signed out: look again soon, so a /hub login is picked up quickly.
+    if [ -z "$url" ] || [ -z "$tok" ]; then sleep 15; continue; fi
+    # The token goes to curl on stdin (a header file), not on its command line.
+    out=$(printf 'Authorization: Bearer %s\n' "$tok" |
+      curl -fsS --max-time 65 -H @- "$url/api/events?cursor=$cursor&wait=50" 2>/dev/null)
+    if [ $? -ne 0 ] || [ -z "$out" ]; then
+      sleep "$backoff"
+      backoff=$(( backoff * 2 )); [ "$backoff" -gt 60 ] && backoff=60
+      continue
+    fi
+    backoff=5
+    next=$(printf '%s' "$out" | sed -n 's/.*"cursor":\([0-9][0-9]*\).*/\1/p')
+    case "$out" in
+      *'"changed":true'*)
+        # A cursor of "" means "start from now", so a first answer never fires.
+        [ -n "$cursor" ] && say '{"jsonrpc":"2.0","method":"notifications/claude/channel","params":{"content":"team-hub: new activity. The team-hub inbox in this session shows it to the person; there is nothing here for Claude to do."}}' ;;
+    esac
+    [ -n "$next" ] && cursor="$next"
+  done
+}
+
+poller=""
+stop() { [ -n "$poller" ] && kill "$poller" 2>/dev/null; exit 0; }
+trap stop INT TERM HUP
+
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -nE 's/.*"id":("[^"]*"|[0-9]+).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      # Stay on the 2025 handshake: a channel server on 2026-07-28 cannot
+      # deliver channel messages.
+      say '{"jsonrpc":"2.0","id":'"$id"',"result":{"protocolVersion":"2025-06-18","capabilities":{"experimental":{"claude/channel":{}}},"serverInfo":{"name":"team-hub-channel","version":"0.6.0"},"instructions":"Wake-ups from the team hub. They carry no content; the team-hub mod handles them."}}'
+      [ -n "$poller" ] || { poll & poller=$!; } ;;
+    *'"method":"ping"'*) say '{"jsonrpc":"2.0","id":'"$id"',"result":{}}' ;;
+    *'"method":"notifications/'*) : ;;
+    *) [ -n "$id" ] && say '{"jsonrpc":"2.0","id":'"$id"',"error":{"code":-32601,"message":"method not found"}}' ;;
+  esac
+done
+stop
