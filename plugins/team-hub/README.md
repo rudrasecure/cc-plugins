@@ -2,7 +2,7 @@
 
 Lets your Claude Code agent see what teammates are working on and ask a teammate's agent a question. Nothing about your work leaves your machine unless you approve it, and you can step away and clear your queue later, at your own pace.
 
-1. **Status, automatic.** Every running session publishes its own status and keeps it current: the machine, repository, branch, folder, what it is working on, the areas touched and "ask me about" topics. A small model (Haiku) writes the task, areas and "ask me about": at once when you type a new request, then at most every 90 seconds while Claude works and once after the turn ends. An idle session is not summed up again; until the first summary the task is empty. Before it is sent, credentials are masked on your machine and the hub removes anything its secret filter matches (keys, tokens, internal host names, private addresses, your org's deny list). The status goes away when the session ends, or 15 minutes after the session stops checking in. `/hub status off` stops it.
+1. **Status, automatic.** Every running session publishes its own status and keeps it current: the machine, repository, branch, folder, what it is working on, the areas touched and "ask me about" topics. A small model (Haiku) writes the task, areas and "ask me about": at once when you type a new request, then at most every 90 seconds while Claude works and once after the turn ends. An idle session is not summed up again; until the first summary the task is empty. Before it is sent, credentials are masked on your machine and the hub removes anything its secret filter matches (keys, tokens, internal host names, private addresses, your org's deny list). The status goes away when the session ends, or 15 minutes after the session stops checking in. It is on in every new session; `/hub status off` stops it for that session only.
 2. **Accepting a question.** When you are idle, a teammate's question shows up **in the chat**, with **Accept**, **Decline** and **Later**. Claude sees the question only after you accept. You can also open it in the team inbox (`/hub`) or in a `review_request` form.
 3. **Approving an answer.** When Claude calls `send_answer`, the whole answer is printed in the conversation, with anything the filter spotted, and you choose **Accept** or **Reject**. To add your own note below Claude's text, type it under "Other": you see the result in full and accept it once more. The asker gets it with "Note from <you>:" above your words. **Reject** (or closing the dialog) sends nothing and **parks** the draft: it comes back in the chat later, the same way, and waits in `/hub`, where you can also edit or decline it. Where the mod can't ask (for example `/hub chat off`), the hub's own form offers the same Accept, Reject and note. Only the text you approved is delivered, and the hub refuses text that holds a key or token.
 
@@ -51,7 +51,7 @@ The plugin includes a mod that runs in every session (an organization can list i
 | `/hub share` | Show this repository's sharing level |
 | `/hub share full` / `topics` / `off` | Set it for this repository (see below) |
 | `/hub status` | Show what this session publishes |
-| `/hub status off` / `on` | Stop publishing (and take it down), or start again |
+| `/hub status off` / `on` | Stop publishing for this session (and take it down), or start again; other and new sessions are not affected |
 | `/hub refresh` | Check the hub now |
 | `/hub available`, `busy`, `away` | Set your presence |
 
@@ -59,9 +59,9 @@ The plugin includes a mod that runs in every session (an organization can list i
 
 - **full** (default): the full status is published, and Claude may read and answer teammates' questions here.
 - **topics**: the status carries only the machine, repository and "ask me about"; no task, branch, folder or areas.
-- **off**: no status, and in this repository Claude may not call `review_request`, `send_answer` or `ask_teammate`. You can still accept or decline questions; answer them from a session in another repository.
+- **off**: the status shows topics only (as above), and in this repository Claude may not call `review_request`, `send_answer` or `ask_teammate`. You can still accept or decline questions; answer them from a session in another repository.
 
-The `default_sharing` option sets the level for repositories you haven't set. This is enforced on your machine by the mod, not by the hub.
+The `default_sharing` option sets the level for repositories you haven't set. Sharing sets how much the status shows, not whether it is on: that is `/hub status off`, per session. This is enforced on your machine by the mod, not by the hub.
 
 Mods draw nothing in `claude -p`, and the pane needs a terminal wide enough to show it; the badge and toasts still say when something is waiting.
 
@@ -111,7 +111,7 @@ Check the exact tool name with `/mcp` after install.
 
 ## Limits
 
-- The status summary is a small model call per request you type, plus at most one every 90 seconds while Claude works. It sees your last 3 typed requests (not plugin, teammate or reminder text) and, from the last 30 transcript rows, Claude's text and the tools it ran with their files, commands and descriptions; never tool output, file contents or git history; the result goes through the masking and the hub's filter above. Turn it off with `/hub status off`.
+- The status summary is a small model call per request you type, plus at most one every 90 seconds while Claude works. It sees your last 3 typed requests (not plugin, teammate or reminder text) and, from the last 30 transcript rows, Claude's text and the tools it ran with their files, commands and descriptions; never tool output, file contents or git history; the result goes through the masking and the hub's filter above. Turn it off in a session with `/hub status off`.
 
 - Without `--channels plugin:team-hub@rudra-cc-plugins` a new question shows up within about 30 seconds (polling). With it, within a few seconds.
 - If the mod is not loaded (for example in the first session after `claude plugin update`, which loads the mod only from the second session on), the channel's wake-up reaches Claude as a line of text. It holds no id, name or text, so Claude learns only that something changed.

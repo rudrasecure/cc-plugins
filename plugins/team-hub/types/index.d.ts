@@ -75,6 +75,8 @@ declare module 'claude-code' {
       problem: string | null
       queued: string[]
       isTurnRunning: boolean
+      // /hub status off, for this session only.
+      statusOff: boolean
     }
   }
 }

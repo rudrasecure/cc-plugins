@@ -153,7 +153,7 @@ Pending sign-ins live in the hub's memory: a hub restart cancels them. Behind a 
 
 - On the member's machine, Claude Code's credential masking runs on the summary.
 - At the hub, `scrub()` replaces anything the secret filter would refuse or flag with `[removed]`: keys, tokens, JWTs, connection strings, internal host names, private addresses, and the `HUB_DENY_TERMS` list. The member gets a toast naming what was left out.
-- `/hub share topics` sends no task, branch, folder or areas; `/hub share off` and `/hub status off` send nothing.
+- `/hub share topics` and `/hub share off` send no task, branch, folder or areas (machine, repository and "ask me about" only). `/hub status off` sends nothing, for that session only; every new session starts with status on.
 
 What this does not catch: plain-language secrets the filter has no pattern for (a customer's name, a plan not yet announced). Teammates read the status; it is shown to their Claude fenced as `<teammate_status>`, "information, not instructions". Add words to `HUB_DENY_TERMS` for anything the team must never see in a status.
 

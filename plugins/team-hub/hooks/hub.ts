@@ -151,17 +151,12 @@ export const ANSWER_CHOICES = ['Reject', 'Accept'] as const
 const LOG_ROW = 1900
 
 export function answerRows(d: { from: string; subject: string; draft: string }, head?: string): string[] {
+  // One transcript row per line: a row the terminal never folds away.
   const title = head ?? `team hub: Claude's answer to ${d.from} ("${oneLine(d.subject).slice(0, 80)}"), in full:`
-  const rows: string[] = []
-  let cur = title
+  const rows = [title]
   for (const line of quote(d.draft).split('\n')) {
-    const add = `\n${line}`
-    if (cur.length + add.length > LOG_ROW && cur !== title) {
-      rows.push(cur)
-      cur = line.slice(0, LOG_ROW)
-    } else cur += add.slice(0, LOG_ROW)
+    for (let i = 0; i === 0 || i < line.length; i += LOG_ROW) rows.push(line.slice(i, i + LOG_ROW))
   }
-  rows.push(cur)
   return rows
 }
 

@@ -8,13 +8,15 @@
 // - An inbox pane (/hub), the fallback: the whole queue, long questions,
 //   editing a draft, and the status draft.
 // - Per-repository sharing (/hub share): off keeps Claude from reading or
-//   answering teammates' questions in this repository and publishes no status.
+//   answering teammates' questions in this repository; status there shows
+//   topics only.
 // - With a key in ~/.config/team-hub/key it uses short-lived access tokens.
 // - Each interactive session publishes its own status on its own
 //   (host, repository, branch, folder, working or idle, and a short summary of
 //   the work and what to ask about, written by a small model from the recent
 //   conversation) and keeps it current. The hub's filter takes secrets and
-//   internal details out. /hub status on|off turns it off for the member.
+//   internal details out. /hub status off turns it off for that session only;
+//   every new session starts with it on.
 // - A reply to a question this session asked comes back into this
 //   conversation on its own, as the hub fenced it.
 // - Teammates' sessions in the same repository are pointed out to
@@ -44,6 +46,8 @@ const seen = atom({ plugin: 'team-hub', key: 'seen' } as const, [] as string[])
 const problem = atom({ plugin: 'team-hub', key: 'problem' } as const, null as string | null)
 const queued = atom({ plugin: 'team-hub', key: 'queued' } as const, [] as string[])
 const isTurnRunning = atom({ plugin: 'team-hub', key: 'isTurnRunning' } as const, false)
+// /hub status off for this session only; every new session starts with it on.
+const statusOff = atom({ plugin: 'team-hub', key: 'statusOff' } as const, false)
 
 const PANE = 'team-hub-inbox'
 const TITLE = 'Team inbox'
@@ -56,7 +60,6 @@ const COMMAND = {
 const CHAT_ASK = 'chatAsk'
 const SHARE_PREFIX = 'share:'
 // In $.store, so it lasts across sessions: whether sessions publish their status.
-const STATUS_AUTO = 'statusAuto'
 // A summary at most this often; a heartbeat this often keeps the row live.
 const SUMMARY_EVERY_MS = 90_000
 const HEARTBEAT_TICKS = 10 // poll ticks: 5 minutes
@@ -420,13 +423,14 @@ async function sharingHere($: EngineInterface, cfg: HubConfig): Promise<Sharing>
 // its own, and keeps it current: at start, when a turn starts and ends, and
 // a heartbeat. A small model sums up the work: at once for each new request
 // the person types, then at most every SUMMARY_EVERY_MS while turns run or
-// after they end. An idle session is not summed up again. Nothing for headless runs or subagents. Sharing `off` for the
-// repository (or /hub status off) publishes nothing and takes the row down.
+// after they end. An idle session is not summed up again. Nothing for headless runs or subagents.
+// The on/off switch is per session: on in every new session, and only
+// /hub status off in that session stops it. Sharing for the repository sets
+// the detail only: full, or topics (also for off: no task, branch or folder).
 async function statusWanted($: EngineInterface, cfg: HubConfig): Promise<'full' | 'topics' | null> {
   if (!isInteractive || !sessionId) return null
-  if ((await $.store.get(STATUS_AUTO)) === false) return null
-  const sharing = await sharingHere($, cfg)
-  return sharing === 'off' ? null : sharing
+  if (await read($, statusOff)) return null
+  return (await sharingHere($, cfg)) === 'full' ? 'full' : 'topics'
 }
 
 async function whereAmI($: EngineInterface): Promise<{ host: string; repo: string; folder: string }> {
@@ -748,6 +752,9 @@ async function answerInChat($: EngineInterface, cfg: HubConfig, input: { request
   asking = true
   try {
     const r = await approveAnswer($, cfg, item)
+    if (r.outcome === 'cannot-ask') return null
+    // Decided here: not offered again in the chat this session (/hub has it).
+    if (r.outcome !== 'answered') putOff.add(`answer:${id}`)
     if (r.outcome === 'answered') {
       return reply(`Sent to ${item.from}${r.note ? ' with a note from your human below your text' : ''}. Delivered text:\n\n${quote(r.text ?? item.draft)}`)
     }
@@ -791,9 +798,19 @@ async function finishAnswer(
 // under "Other" is their own note, added below the answer; they see the
 // result in full and accept it once more. Reject (and a closed dialog)
 // sends nothing: the draft stays parked in /hub.
-async function approveAnswer($: EngineInterface, cfg: HubConfig, item: AnswerItem): Promise<{ outcome: 'answered' | 'rejected' | 'parked'; text?: string; note?: string }> {
+async function approveAnswer(
+  $: EngineInterface, cfg: HubConfig, item: AnswerItem,
+): Promise<{ outcome: 'answered' | 'rejected' | 'parked' | 'cannot-ask'; text?: string; note?: string }> {
   for (const row of answerRows(item)) $.ui.log(row)
-  const choice = await askOrLater($, answerPrompt(item), [...ANSWER_CHOICES])
+  let choice: string | null
+  try {
+    choice = await $.ui.ask(answerPrompt(item), { options: [...ANSWER_CHOICES], header: 'Team hub' })
+  } catch (e) {
+    // Closed by the person: nothing sent. Any other failure: the dialog
+    // could not be shown here, so the caller falls back to the hub's form.
+    if (!/dismiss|cancel|interrupt|abort|reject/i.test(errorText(e))) return { outcome: 'cannot-ask' }
+    choice = null
+  }
   let note = ''
   if (choice !== null && choice !== 'Accept' && choice !== 'Reject' && choice.trim()) {
     note = choice.trim()
@@ -871,7 +888,7 @@ async function offerAnswer($: EngineInterface, cfg: HubConfig, id: string): Prom
   const item: AnswerItem = { kind: 'answer', id, state: d.state, from: it?.from ?? 'a teammate', subject: it?.subject ?? '', draft: d.draft, flags: d.flags }
   const r = await approveAnswer($, cfg, item)
   putOff.add(`answer:${id}`)
-  return r.outcome === 'parked' ? 'later' : 'done'
+  return r.outcome === 'parked' || r.outcome === 'cannot-ask' ? 'later' : 'done'
 }
 
 // Offer the next question or parked draft in the chat, one at a time, only
@@ -1086,8 +1103,7 @@ export const register: Register = (on, options) => {
     }
     if (arg === 'refresh') return { text: badgeOf(countsOf(await read($, inbox))) ?? 'team hub: nothing waiting.' }
     if (arg === 'status') {
-      if ((await $.store.get(STATUS_AUTO)) === false) return { text: 'Automatic status is off for you (/hub status on to turn it on).' }
-      if ((await sharingHere($, cfg)) === 'off') return { text: 'Sharing is off for this repository, so this session publishes no status. /hub share topics or /hub share full to change it.' }
+      if (await read($, statusOff)) return { text: 'Status is off for this session (/hub status on to turn it back on). Other sessions are not affected.' }
       await publishStatus($, cfg, (await read($, isTurnRunning)) ? 'working' : 'idle')
       const s = await read($, myStatus)
       if (!s) return { text: 'team hub: no status published yet (is the hub reachable?).' }
@@ -1122,15 +1138,14 @@ export const register: Register = (on, options) => {
       if (level === '') return { text: `Sharing for ${repo}: ${await sharingHere($, cfg)}. Change with /hub share full|topics|off.` }
       if (!SHARING.includes(level as Sharing)) return { text: 'Usage: /hub share full|topics|off' }
       await $.store.set(SHARE_PREFIX + repo, level)
-      if (level === 'off') await takeStatusDown($, cfg)
-      else await publishStatus($, cfg, (await read($, isTurnRunning)) ? 'working' : 'idle')
-      return { text: `Sharing for ${repo}: ${level}.` }
+      await publishStatus($, cfg, (await read($, isTurnRunning)) ? 'working' : 'idle')
+      return { text: `Sharing for ${repo}: ${level}.${level === 'full' ? '' : ' Status here shows topics only (no task, branch or folder); /hub status off stops it for this session.'}` }
     }
     if (arg === 'status off' || arg === 'status on') {
-      await $.store.set(STATUS_AUTO, arg === 'status on')
+      await update($, statusOff, () => arg === 'status off')
       if (arg === 'status off') await takeStatusDown($, cfg)
       else await publishStatus($, cfg, (await read($, isTurnRunning)) ? 'working' : 'idle')
-      return { text: `Automatic status: ${arg === 'status on' ? 'on' : 'off (this session\'s status is taken down; other sessions stop at their next update)'}.` }
+      return { text: `Status for this session: ${arg === 'status on' ? 'on' : 'off (taken down; other sessions and new sessions keep theirs)'}.` }
     }
     if (['available', 'busy', 'away'].includes(arg)) {
       presence = null

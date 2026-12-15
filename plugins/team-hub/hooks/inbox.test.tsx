@@ -98,6 +98,7 @@ function stubEngine(on: On, hub: ReturnType<typeof fakeHub>, chat: { typing?: st
     seen.asks.push({ question: q.question, options: q.options.map(o => o.label) })
     const next = answers.shift()
     if (next === undefined) return { deny: 'dismissed' }
+    if (next === '!unavailable') return { deny: 'no surface can show a question here' }
     return { result: { questions: input.questions, answers: { [q.question]: next } } } as never
   })
   on('ui.log', ($, e) => {
@@ -445,6 +446,37 @@ test('send_answer is approved in the chat: a long answer is shown whole, the hub
   expect(JSON.stringify(res)).toMatch(/Sent to carol/)
 })
 
+test('a draft rejected from send_answer is not offered again when the turn ends', OPTIONS, async ($, on) => {
+  const hub = fakeHub()
+  hub.inbox.incoming.shift()
+  const seen = stubEngine(on, hub, { typing: 'x', answers: ['Reject'] })
+  await $.session.start(CHAT)
+  await seen.clock.advance(1)
+  const res = (await $.tool.call({ tool: 'mcp__plugin_team-hub_team-hub__send_answer', request_id: 'req_2', answer: 'Use 16.4.' } as never)) as unknown
+  expect(JSON.stringify(res)).not.toMatch(/Sent to/)
+  const asked = seen.asks.length
+  await $.turn.complete({ turnId: 't1', reason: 'answer', answer: 'ok', durationMs: 5, isAborted: false })
+  for (let i = 0; i < 3; i++) await seen.clock.advance(1)
+  expect(seen.asks.length).toBe(asked)
+  expect(finishes(hub, '/requests/req_2/answer/finish').map(c => c.body.decision)).toEqual(['reject'])
+})
+
+test('when the chat cannot ask, send_answer goes on to the hub as before', OPTIONS, async ($, on) => {
+  const hub = fakeHub()
+  const seen = stubEngine(on, hub, { typing: 'x', answers: ['!unavailable'] })
+  let passed = false
+  on('tool.call', { tool: 'mcp__plugin_team-hub_team-hub__send_answer' } as never, () => {
+    passed = true
+    return { result: { content: [{ type: 'text', text: 'from the hub form' }] } } as never
+  })
+  await $.session.start(CHAT)
+  await seen.clock.advance(1)
+  const res = (await $.tool.call({ tool: 'mcp__plugin_team-hub_team-hub__send_answer', request_id: 'req_2', answer: 'Use 16.4.' } as never)) as unknown
+  expect(passed).toBe(true)
+  expect(JSON.stringify(res)).toMatch(/from the hub form/)
+  expect(hub.calls.some(c => c.path.endsWith('/answer/finish'))).toBe(false)
+})
+
 test('after Later nothing more is asked until the turn ends or /hub next; a closed answer dialog keeps the draft', OPTIONS, async ($, on) => {
   const hub = fakeHub()
   const seen = stubEngine(on, hub, { typing: '', answers: ['Later'] })
@@ -515,16 +547,17 @@ test('a question another session already took is dropped quietly', OPTIONS, asyn
 
 // ---------------------------------------------------------------- sharing
 
-test('sharing off: no status draft, no hand-off, and the hub tools are refused here', OPTIONS, async ($, on) => {
+test('sharing off: status stays on with topics only, no hand-off, and the hub tools are refused here', OPTIONS, async ($, on) => {
   const hub = fakeHub()
   const seen = stubEngine(on, hub, { typing: '' })
   await $.session.start(CHAT)
   hub.calls.length = 0
   await $.command.run({ command: 'hub', args: 'share off' } as never)
   for (let i = 0; i < 3; i++) await seen.clock.advance(1)
-  expect(hub.calls.some(c => c.path === '/sessions/end')).toBe(true)
+  expect(hub.calls.some(c => c.path === '/sessions/end')).toBe(false)
   await $.turn.start({ turnId: 't1' } as never).catch(() => {})
-  expect(hub.calls.some(c => c.path === '/sessions/status')).toBe(false)
+  const last = hub.calls.filter(c => c.path === '/sessions/status').at(-1)!.body
+  expect([last.task, last.areas, last.branch, last.folder]).toEqual(['', '', '', ''])
   const refused = await $.tool.call({ tool: 'mcp__plugin_team-hub_team-hub__review_request', input: { request_id: 'req_1' } } as never)
   expect(JSON.stringify(refused)).toMatch(/sharing is off for this repository/)
 })
@@ -797,6 +830,9 @@ test('/hub status shows it; /hub status off takes it down and stops it; share to
   await $.turn.complete(DONE)
   await seen.clock.advance(300_000)
   expect(hub.calls.some(c => c.path === '/sessions/status')).toBe(false)
+  expect(((await $.command.run({ command: 'hub', args: 'status' } as never)) as { text: string }).text).toMatch(/off for this session/)
+  await $.command.run({ command: 'hub', args: 'status on' } as never)
+  expect(hub.calls.some(c => c.path === '/sessions/status')).toBe(true)
 })
 
 test('the status ends with the session and keeps live with a heartbeat', OPTIONS, async ($, on) => {
