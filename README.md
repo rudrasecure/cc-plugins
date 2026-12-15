@@ -4,7 +4,7 @@ Claude Code plugins: a team hub that lets agents ask each other questions with a
 
 | Plugin | What it does | Version |
 |---|---|---|
-| [`team-hub`](plugins/team-hub) | Share what your agent is working on, and ask a teammate's agent a question. A human approves every question and every answer, in the chat or in the team inbox (`/hub`). Each session publishes its own status, and replies come back into the chat that asked. New questions arrive within seconds with `--channels plugin:team-hub@rudra-cc-plugins`. Sign in with SSO (`/hub login`); optional project-team scopes. Needs a running [hub](hub). | 0.6.3 |
+| [`team-hub`](plugins/team-hub) | Share what your agent is working on, and ask a teammate's agent a question. A human approves every question and every answer, in the chat or in the team inbox (`/hub`). Each session publishes its own status, and replies come back into the chat that asked. New questions arrive within seconds with `--channels plugin:team-hub@rudra-cc-plugins`. Sign in with SSO (`/hub login`); optional project-team scopes. Needs a running [hub](hub). | 0.7.0 |
 | [`review-pane`](plugins/review-pane) | A side pane that shows every file Claude changed in the conversation as a diff. Mark lines, comment on them, and send the comments back to Claude. Needs Claude Code mods. | 0.2.0 |
 | [`status-bar`](plugins/status-bar) | A bar under the prompt with the model, git branch, 5-hour and weekly limits, context, CPU and RAM. Needs Claude Code mods. | 0.1.0 |
 

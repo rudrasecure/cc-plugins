@@ -29,7 +29,7 @@ import type { EngineInterface, Register, RenderElement } from 'claude-code'
 
 import type { Inbox, OpenItem, SessionStatus } from '../types'
 import {
-  HubError, KEY_FILE, SHARING, SUMMARY_SCHEMA, SUMMARY_SYSTEM, ago, answerQuestion, askedIdFrom, badgeOf, configFrom, countsOf, 
+  HubError, KEY_FILE, SHARING, SUMMARY_SCHEMA, SUMMARY_SYSTEM, ago, ANSWER_CHOICES, answerPrompt, answerRows, askedIdFrom, replyIsElsewhere, replyIsMine, withNote, badgeOf, configFrom, countsOf, 
   newItems, nextOffer, parseSummary, quote, repoName, reviewQuestion, seenKeys, subjectOf, summaryPrompt, tidyFolder, workDigest,
 } from './hub'
 import type { WorkSummary } from './hub'
@@ -88,6 +88,9 @@ let newAsk = false
 // The last summary's outcome, for /hub status.
 let summaryNote = ''
 const ASKS_KEPT = 3
+// Consultations: how long to wait for teammates before answering anyway.
+const CONSULT_WAIT_MS = 15 * 60_000
+const consultNudged = new Set<string>()
 let ticks = 0
 let nudgedAt = -Infinity
 let delivering = false
@@ -154,7 +157,12 @@ async function hubCall<T>(
   const send = (token: string) =>
     $.http.fetch(`${cfg.url}/api${path}`, {
       method,
-      headers: { authorization: `Bearer ${token}`, ...(body ? { 'content-type': 'application/json' } : {}) },
+      headers: {
+        authorization: `Bearer ${token}`,
+        ...(body ? { 'content-type': 'application/json' } : {}),
+        // Which session this is: a reply goes back to the session that asked.
+        ...(sessionId ? { 'x-team-hub-session': sessionId } : {}),
+      },
       ...(body ? { body: JSON.stringify(body) } : {}),
       timeoutMs,
     })
@@ -191,7 +199,7 @@ async function hubTeammates($: EngineInterface, cfg: HubConfig) {
   return hubCall<{ teammates: { member: string; sessions: TeammateSession[] }[] }>($, cfg, 'GET', '/teammates', undefined, 2500)
 }
 async function hubResult($: EngineInterface, cfg: HubConfig, id: string) {
-  return hubCall<{ id: string; to: string; subject: string; state: string; answer?: string | null; reason?: string | null; forModel?: string }>(
+  return hubCall<{ id: string; to: string; subject: string; state: string; answer?: string | null; reason?: string | null; forRequest?: string | null; forModel?: string }>(
     $, cfg, 'GET', `/requests/${encodeURIComponent(id)}/result`,
   )
 }
@@ -206,13 +214,16 @@ async function hubReviewStart($: EngineInterface, cfg: HubConfig, id: string) {
 async function hubReviewFinish($: EngineInterface, cfg: HubConfig, id: string, state: string, decision: 'accept' | 'decline', reason: string) {
   return hubCall<{ outcome: string }>($, cfg, 'POST', req(id, 'review/finish'), { state, decision, reason })
 }
-async function hubAnswerStart($: EngineInterface, cfg: HubConfig, id: string) {
-  return hubCall<{ state: string; draft: string; flags: string[] }>($, cfg, 'POST', req(id, 'answer/start'), {})
+async function hubAnswerStart($: EngineInterface, cfg: HubConfig, id: string, draft?: string) {
+  return hubCall<{ state: string; draft: string; flags: string[] }>($, cfg, 'POST', req(id, 'answer/start'), draft === undefined ? {} : { draft })
 }
+// 'reject' sends nothing and keeps the draft parked in /hub.
 async function hubAnswerFinish(
-  $: EngineInterface, cfg: HubConfig, id: string, state: string, decision: 'send' | 'decline', replacement: string, reason: string,
+  $: EngineInterface, cfg: HubConfig, id: string, state: string, decision: 'send' | 'decline' | 'reject', replacement: string, reason: string, note = '',
 ) {
-  return hubCall<{ outcome: string; text: string | null }>($, cfg, 'POST', req(id, 'answer/finish'), { state, decision, replacement, reason })
+  return hubCall<{ outcome: string; text: string | null }>($, cfg, 'POST', req(id, 'answer/finish'), {
+    state, decision, replacement, reason, ...(note ? { note } : {}),
+  })
 }
 
 const short = (s: string, n: number) => (s.length > n ? `${s.slice(0, n - 1)}…` : s)
@@ -245,9 +256,13 @@ async function poll($: EngineInterface, cfg: HubConfig, { quiet = false } = {}):
       const first = box.incoming.find(r => r.id === fresh.incoming[0])
       if (fresh.incoming.length === 1 && first) $.ui.toast(`team hub: ${first.from} asks "${short(first.subject, 60)}" (/hub)`)
       else if (fresh.incoming.length > 1) $.ui.toast(`team hub: ${fresh.incoming.length} new questions (/hub)`)
-      // Replies to this session's own questions come into the chat instead.
-      const mine = new Set(await read($, asked))
-      const others = fresh.results.filter(id => !mine.has(id))
+      // A reply goes to the session that asked: this one takes its own into
+      // the chat, and leaves another running session's alone.
+      const mine = await read($, asked)
+      const others = fresh.results.filter(id => {
+        const o = box.outgoing.find(x => x.id === id)
+        return !o || (!replyIsMine(o, sessionId, mine) && !replyIsElsewhere(o, sessionId))
+      })
       if (others.length) $.ui.toast(`team hub: ${others.length} of your questions got a reply (/hub)`)
     }
     $.clock.after(0, () => bg(deliverReplies($, cfg)))
@@ -562,15 +577,16 @@ async function deliverReplies($: EngineInterface, cfg: HubConfig): Promise<void>
   if (!isInteractive || delivering) return
   const ids = await read($, asked)
   const box = await read($, inbox)
-  if (!ids.length || !box) return
-  const due = ids.filter(id => {
-    const o = box.outgoing.find(r => r.id === id)
-    return !o || (o.state !== 'pending' && o.state !== 'accepted')
-  })
-  if (!due.length) return
+  if (!box) return
+  const final = (state: string) => state !== 'pending' && state !== 'accepted'
+  const due = [
+    ...box.outgoing.filter(o => replyIsMine(o, sessionId, ids) && final(o.state)).map(o => o.id),
+    // Asked here but no longer listed (read elsewhere already): fetch anyway.
+    ...ids.filter(id => !box.outgoing.some(o => o.id === id)),
+  ]
   delivering = true
   try {
-    for (const id of due) {
+    for (const id of [...new Set(due)]) {
       let r: Awaited<ReturnType<typeof hubResult>>
       try {
         r = await hubResult($, cfg, id)
@@ -582,27 +598,64 @@ async function deliverReplies($: EngineInterface, cfg: HubConfig): Promise<void>
       await update($, asked, a => a.filter(x => x !== id))
       const what = r.state === 'answered' ? `${r.to} answered` : r.state === 'declined' ? `${r.to} declined` : `no answer from ${r.to} (expired)`
       const subject = short(r.subject.replace(/\s+/g, ' '), 80)
-      const text =
-        `team hub: a reply came back to the question this session asked a teammate.\n\n${r.forModel}\n\n` +
-        `If it still matters for the work it was asked for, use it and carry on; tell the person briefly what came back.`
-      const running = await read($, isTurnRunning)
-      const typed = running ? '' : ((await $.prompt.read()).text ?? '').trim()
-      const chatOn = (await $.store.get(CHAT_ASK)) !== false
-      if (running) {
-        $.ui.log(`team hub: ${what}: "${subject}" (passed to Claude)`)
-        await $.prompt.submit({ text, wait: false })
-      } else if (!typed && chatOn) {
-        $.ui.log(`team hub: ${what}: "${subject}"`)
-        await $.prompt.submit({ text })
-      } else {
-        await $.session.append({ message: { type: 'user', content: [{ type: 'text', text }] } })
-        const body = r.state === 'answered' && r.answer ? `\n${quote(r.answer)}` : r.reason ? ` (${r.reason})` : ''
-        $.ui.log(`team hub: ${what}: "${subject}"${body}\nClaude sees it with your next message.`)
-        $.ui.toast(`team hub: ${what} your question "${short(subject, 40)}"`)
+      // A consultation: say which of the others are still out.
+      let consult = ''
+      if (r.forRequest) {
+        const open = box.outgoing.filter(o => o.forRequest === r.forRequest && o.id !== id && !final(o.state))
+        consult = open.length
+          ? `\n\nStill waiting on: ${open.map(o => o.to).join(', ')} (for ${r.forRequest}).`
+          : `\n\nAll consultations for ${r.forRequest} are in: send the consolidated answer now.`
       }
+      const text =
+        `team hub: a reply came back to the question this session asked a teammate.\n\n${r.forModel}${consult}\n\n` +
+        `If it still matters for the work it was asked for, use it and carry on; tell the person briefly what came back.`
+      const body = r.state === 'answered' && r.answer ? `\n${quote(r.answer)}` : r.reason ? ` (${r.reason})` : ''
+      await toClaude($, text, `team hub: ${what}: "${subject}"${body}`, `team hub: ${what} your question "${short(subject, 40)}"`)
     }
+    await nudgeConsultations($, box)
   } finally {
     delivering = false
+  }
+}
+
+// Into this conversation, framed as the plugin's message: into the running
+// turn; a turn of its own when idle and nothing is typed; else it waits for
+// the person's next message, shown in the transcript meanwhile.
+async function toClaude($: EngineInterface, text: string, shown: string, toast: string): Promise<void> {
+  const running = await read($, isTurnRunning)
+  const typed = running ? '' : ((await $.prompt.read()).text ?? '').trim()
+  const chatOn = (await $.store.get(CHAT_ASK)) !== false
+  if (running) {
+    $.ui.log(`${shown}\n(passed to Claude)`)
+    await $.prompt.submit({ text, wait: false })
+  } else if (!typed && chatOn) {
+    $.ui.log(shown)
+    await $.prompt.submit({ text })
+  } else {
+    await $.session.append({ message: { type: 'user', content: [{ type: 'text', text }] } })
+    $.ui.log(`${shown}\nClaude sees it with your next message.`)
+    $.ui.toast(toast)
+  }
+}
+
+// Consultations still out CONSULT_WAIT_MS after they were sent: once per
+// question, Claude is told to send the consolidated answer with what it has.
+async function nudgeConsultations($: EngineInterface, box: Inbox): Promise<void> {
+  const out = box.outgoing.filter(o => o.forRequest && o.session === sessionId && (o.state === 'pending' || o.state === 'accepted'))
+  const byParent = new Map<string, typeof out>()
+  for (const o of out) byParent.set(o.forRequest!, [...(byParent.get(o.forRequest!) ?? []), o])
+  for (const [parent, open] of byParent) {
+    if (consultNudged.has(parent)) continue
+    if (!box.incoming.some(q => q.id === parent && q.state === 'accepted')) continue
+    if (Date.now() - Math.min(...open.map(o => o.createdAt ?? Date.now())) < CONSULT_WAIT_MS) continue
+    consultNudged.add(parent)
+    await toClaude(
+      $,
+      `team hub: ${Math.round(CONSULT_WAIT_MS / 60_000)} minutes have passed since you consulted teammates for ${parent}, and ${open.map(o => o.to).join(', ')} ${open.length === 1 ? 'has' : 'have'} not answered. ` +
+        `Send the consolidated answer to ${parent} now with send_answer, using what you have and saying who did not reply.`,
+      `team hub: no reply yet from ${open.map(o => o.to).join(', ')}; Claude will answer ${parent} with what it has.`,
+      `team hub: sending the answer to ${parent} without ${open.map(o => o.to).join(', ')}`,
+    )
   }
 }
 
@@ -677,11 +730,47 @@ async function finishReview($: EngineInterface, cfg: HubConfig, item: ReviewItem
   }
 }
 
+// send_answer, approved in the chat. Null: let the hub's own form do it.
+async function answerInChat($: EngineInterface, cfg: HubConfig, input: { request_id?: unknown; answer?: unknown }): Promise<{ result: unknown } | null> {
+  const id = String(input.request_id ?? '')
+  const draft = String(input.answer ?? '')
+  const reply = (text: string, isError = false) => ({ result: { content: [{ type: 'text', text }], ...(isError ? { isError: true } : {}) } })
+  let d: Awaited<ReturnType<typeof hubAnswerStart>>
+  try {
+    d = await hubAnswerStart($, cfg, id, draft)
+  } catch (e) {
+    if (e instanceof HubError && e.status === 409) return reply(e.message, true)
+    return null
+  }
+  if (!subjectOf(await read($, inbox), id)) await poll($, cfg, { quiet: true })
+  const it = subjectOf(await read($, inbox), id)
+  const item: AnswerItem = { kind: 'answer', id, state: d.state, from: it?.from ?? 'the asker', subject: it?.subject ?? '', draft: d.draft, flags: d.flags }
+  asking = true
+  try {
+    const r = await approveAnswer($, cfg, item)
+    if (r.outcome === 'answered') {
+      return reply(`Sent to ${item.from}${r.note ? ' with a note from your human below your text' : ''}. Delivered text:\n\n${quote(r.text ?? item.draft)}`)
+    }
+    if (r.outcome === 'rejected') {
+      return reply(
+        `Your human rejected this draft. Nothing was sent; the draft waits in their team inbox (/hub). Ask them what to change, then call send_answer with a new draft, or leave it if they want to decline it there.`,
+      )
+    }
+    return reply(
+      `No decision was made. Nothing was sent. The draft is parked in your human's team inbox (/hub), where they can send or decline it when they are ready. Do not call send_answer again for this question unless they ask.`,
+    )
+  } catch (e) {
+    return reply(`team hub: ${errorText(e)}. Nothing was sent.`, true)
+  } finally {
+    asking = false
+  }
+}
+
 async function finishAnswer(
-  $: EngineInterface, cfg: HubConfig, item: AnswerItem, decision: 'send' | 'decline', typed: string, reason: string,
-): Promise<void> {
+  $: EngineInterface, cfg: HubConfig, item: AnswerItem, decision: 'send' | 'decline' | 'reject', typed: string, reason: string, note = '',
+): Promise<{ outcome: string; text: string | null }> {
   const res = await withFresh(
-    s => hubAnswerFinish($, cfg, item.id, s, decision, typed, reason),
+    s => hubAnswerFinish($, cfg, item.id, s, decision, typed, reason, note),
     item.state,
     async () => {
       const d = await hubAnswerStart($, cfg, item.id)
@@ -689,8 +778,38 @@ async function finishAnswer(
     },
   )
   await poll($, cfg, { quiet: true })
+  if (res.outcome === 'parked') {
+    $.ui.log(`team hub: nothing sent to ${item.from}; the draft waits in /hub`)
+    return res
+  }
   $.ui.log(res.outcome === 'answered' ? `team hub: answer sent to ${item.from}` : `team hub: you declined to answer ${item.from}`)
   $.ui.toast(res.outcome === 'answered' ? `team hub: answer sent to ${item.from}` : `team hub: declined; ${item.from} will be told`)
+  return res
+}
+
+// The member reads the whole answer, then Accepts or Rejects it. Text typed
+// under "Other" is their own note, added below the answer; they see the
+// result in full and accept it once more. Reject (and a closed dialog)
+// sends nothing: the draft stays parked in /hub.
+async function approveAnswer($: EngineInterface, cfg: HubConfig, item: AnswerItem): Promise<{ outcome: 'answered' | 'rejected' | 'parked'; text?: string; note?: string }> {
+  for (const row of answerRows(item)) $.ui.log(row)
+  const choice = await askOrLater($, answerPrompt(item), [...ANSWER_CHOICES])
+  let note = ''
+  if (choice !== null && choice !== 'Accept' && choice !== 'Reject' && choice.trim()) {
+    note = choice.trim()
+    const me = (await read($, inbox))?.member ?? 'you'
+    for (const row of answerRows({ ...item, draft: withNote(item.draft, me, note) }, `team hub: with your note, this is what ${item.from} gets:`)) $.ui.log(row)
+    const sure = await askOrLater($, answerPrompt(item, true), [...ANSWER_CHOICES])
+    if (sure !== 'Accept') {
+      await finishAnswer($, cfg, item, 'reject', '', '')
+      return { outcome: sure === null ? 'parked' : 'rejected' }
+    }
+  } else if (choice !== 'Accept') {
+    await finishAnswer($, cfg, item, 'reject', '', '')
+    return { outcome: choice === 'Reject' ? 'rejected' : 'parked' }
+  }
+  const res = await finishAnswer($, cfg, item, 'send', '', '', note)
+  return res.outcome === 'answered' ? { outcome: 'answered', text: res.text ?? item.draft, note } : { outcome: 'parked' }
 }
 
 // ---------------------------------------------------------------- in chat
@@ -750,35 +869,9 @@ async function offerAnswer($: EngineInterface, cfg: HubConfig, id: string): Prom
   const it = subjectOf(await read($, inbox), id)
   const d = await hubAnswerStart($, cfg, id)
   const item: AnswerItem = { kind: 'answer', id, state: d.state, from: it?.from ?? 'a teammate', subject: it?.subject ?? '', draft: d.draft, flags: d.flags }
-  const { text, fits } = answerQuestion(item)
-  const choice = await askOrLater($, text, fits ? ['Later', 'Send', 'Decline', 'Edit in /hub'] : ['Later', 'Edit in /hub', 'Decline'])
-  if (choice === 'Send' && fits) {
-    await finishAnswer($, cfg, item, 'send', '', '')
-    return 'done'
-  }
-  if (choice === 'Decline') {
-    const why = await declineReason($, item.from)
-    if (why !== null) {
-      await finishAnswer($, cfg, item, 'decline', '', why)
-      return 'done'
-    }
-  } else if (choice === 'Edit in /hub') {
-    replacementText = item.draft
-    reasonText = ''
-    await update($, open, () => item)
-    await openPane($, true)
-    putOff.add(`answer:${id}`)
-    return 'done'
-  } else if (choice !== null && choice !== 'Later' && choice !== 'Send' && choice.trim() && fits) {
-    // Text typed under "Other" is the member's own answer: confirm it.
-    const sure = await askOrLater($, `Team hub: send this to ${item.from} instead?\n\n${quote(choice.trim())}`, ['Cancel', 'Send'])
-    if (sure === 'Send') {
-      await finishAnswer($, cfg, item, 'send', choice.trim(), '')
-      return 'done'
-    }
-  }
+  const r = await approveAnswer($, cfg, item)
   putOff.add(`answer:${id}`)
-  return 'later'
+  return r.outcome === 'parked' ? 'later' : 'done'
 }
 
 // Offer the next question or parked draft in the chat, one at a time, only
@@ -960,7 +1053,14 @@ export const register: Register = (on, options) => {
         deny: `Team hub sharing is off for this repository (${await repoOf($)}), so nothing from this session goes to teammates: no reading or answering their questions, no asking, no status. The member can change it with /hub share full or /hub share topics.`,
       }
     }
-    const ran = await next(e)
+    // The answer is approved here, in the chat, with the whole text shown.
+    if (cfg && String(e.tool).endsWith('send_answer') && isInteractive && (await $.store.get(CHAT_ASK)) !== false) {
+      const answered = await answerInChat($, cfg, e as unknown as { request_id?: unknown; answer?: unknown })
+      if (answered) return answered as never
+    }
+    // A question names the session that asked it, so its reply comes back here.
+    const call = sessionId && String(e.tool).endsWith('ask_teammate') ? { ...e, from_session: sessionId } : e
+    const ran = await next(call as never)
     if (cfg && TOOL_PREFIX.test(String(e.tool))) {
       await poll($, cfg, { quiet: true })
       const text = JSON.stringify(ran)

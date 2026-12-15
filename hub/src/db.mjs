@@ -192,6 +192,10 @@ function migrate(db) {
   const cols = db.prepare(`SELECT name FROM pragma_table_info('requests')`).all().map((c) => c.name);
   if (!cols.includes('purged_at')) db.exec('ALTER TABLE requests ADD COLUMN purged_at INTEGER');
   if (!cols.includes('hidden_removed')) db.exec('ALTER TABLE requests ADD COLUMN hidden_removed INTEGER NOT NULL DEFAULT 0');
+  // The Claude Code session that asked (its reply goes back there), and the
+  // question this one consults about (a teammate gathering answers).
+  if (!cols.includes('asker_session')) db.exec('ALTER TABLE requests ADD COLUMN asker_session TEXT');
+  if (!cols.includes('for_request')) db.exec('ALTER TABLE requests ADD COLUMN for_request TEXT');
   // The company email an admin links to a member, and the SSO
   // subject bound on their first sign-in.
   const mcols = db.prepare(`SELECT name FROM pragma_table_info('members')`).all().map((c) => c.name);

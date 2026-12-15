@@ -19,7 +19,7 @@ const PANE = {
   },
 } as const
 
-type Call = { method: string; path: string; body: Record<string, unknown>; auth?: string }
+type Call = { method: string; path: string; body: Record<string, unknown>; auth?: string; session?: string }
 
 // A hub in memory: answers the REST API the mod uses and records every call.
 function fakeHub() {
@@ -41,9 +41,13 @@ function fakeHub() {
     if (path === '/requests/req_1/review/start')
       return { state: 'apv_r.sig', from: 'alice', subject: 'deploys', body: 'How do I deploy shop-api?', createdAt: 0, flags: [] }
     if (path === '/requests/req_1/review/finish') return { outcome: body.decision === 'accept' ? 'accepted' : 'declined' }
-    if (path === '/requests/req_2/answer/start') return { state: 'apv_a.sig', draft: 'It is 16.4.', flags: [] }
-    if (path === '/requests/req_2/answer/finish')
-      return body.decision === 'decline' ? { outcome: 'declined', text: null } : { outcome: 'answered', text: body.replacement || 'It is 16.4.' }
+    if (path === '/requests/req_2/answer/start') return { state: 'apv_a.sig', draft: (body.draft as string | undefined) ?? 'It is 16.4.', flags: [] }
+    if (path === '/requests/req_2/answer/finish') {
+      if (body.decision === 'decline') return { outcome: 'declined', text: null }
+      if (body.decision !== 'send') return { outcome: 'parked', text: null }
+      const base = (body.replacement as string) || 'It is 16.4.'
+      return { outcome: 'answered', text: body.note ? `${base}\n\nNote from bob:\n${body.note}` : base }
+    }
     if (path === '/token') return { token: 'thub_s_access1', expiresAt: Date.now() + 3600_000 }
     if (path === '/sessions/status') {
       const { session: _s, ...status } = body
@@ -83,7 +87,7 @@ function stubEngine(on: On, hub: ReturnType<typeof fakeHub>, chat: { typing?: st
   const seen = {
     status: [] as (string | undefined)[], toasts: [] as string[], prompts: [] as string[], asks: [] as { question: string; options: string[] }[],
     logs: [] as string[], runs: [] as string[][], submits: [] as { text: string; wait?: boolean; origin?: unknown }[], appended: [] as string[],
-    models: [] as unknown[],
+    models: [] as unknown[], askInputs: [] as Record<string, unknown>[],
   }
   const answers = [...(chat.answers ?? [])]
   on('prompt.read', () => ({ value: { text: chat.typing ?? 'still typing', cursor: 0 } }) as never)
@@ -109,7 +113,7 @@ function stubEngine(on: On, hub: ReturnType<typeof fakeHub>, chat: { typing?: st
     const url = new URL(e.url)
     const path = url.pathname.replace(/^\/api/, '')
     const body = e.init?.body && typeof e.init.body === 'string' ? (JSON.parse(e.init.body) as Record<string, unknown>) : {}
-    hub.calls.push({ method: e.init?.method ?? 'GET', path, body, auth: e.init?.headers?.authorization })
+    hub.calls.push({ method: e.init?.method ?? 'GET', path, body, auth: e.init?.headers?.authorization, session: e.init?.headers?.['x-team-hub-session'] })
     const value = hub.answer(path, body) as { __status?: number } | null
     if (value === null) return { value: { status: 404, ok: false, headers: {}, text: '{"error":"not found"}' } } as never
     if (value.__status) return { value: { status: value.__status, ok: false, headers: {}, text: JSON.stringify(value) } } as never
@@ -130,7 +134,7 @@ function stubEngine(on: On, hub: ReturnType<typeof fakeHub>, chat: { typing?: st
   on('turn.start', ($, e) => ({ turnId: e.turnId }) as never)
   on('turn.complete', () => ({ text: '' }))
   on('session.end', () => ({ sessionId: 'sess-bob-0001' }) as never)
-  on('tool.call', { tool: ASK }, () => ({ result: { content: [{ type: 'text', text: 'Queued as req_mine01 for alice.' }], structuredContent: { request_id: 'req_mine01' } } }) as never)
+  on('tool.call', { tool: ASK }, ($, e) => (seen.askInputs.push({ ...(e as object) }), { result: { content: [{ type: 'text', text: 'Queued as req_mine01 for alice.' }], structuredContent: { request_id: 'req_mine01' } } }) as never)
   on('command.list', () => ({ value: [] }) as never)
   on('command.register', () => ({ value: undefined as never }))
   on('ui.open', () => ({ value: { isPlaced: true } }))
@@ -389,31 +393,59 @@ test('Decline in the chat, with a reason typed under Other', OPTIONS, async ($, 
   expect(seen.prompts.length).toBe(0)
 })
 
-test('a parked draft is sent from the chat as shown', OPTIONS, async ($, on) => {
+test('a parked draft: the whole answer is shown, then only Reject or Accept', OPTIONS, async ($, on) => {
   const hub = fakeHub()
   hub.inbox.incoming.shift() // only the parked draft is waiting
-  const seen = stubEngine(on, hub, { typing: '', answers: ['Send'] })
+  const seen = stubEngine(on, hub, { typing: '', answers: ['Accept'] })
   await $.session.start(CHAT)
   await seen.clock.advance(1)
   await seen.clock.advance(1)
-  expect(seen.asks[0]!.question).toMatch(/send this answer to carol/)
-  expect(seen.asks[0]!.options).toEqual(['Later', 'Send', 'Decline', 'Edit in /hub'])
+  expect(seen.logs.join('\n')).toMatch(/Claude's answer to carol \("databases"\), in full:\n│ It is 16\.4\./)
+  expect(seen.asks[0]!.question).toMatch(/send this answer to carol\? The full text is shown above\./)
+  expect(seen.asks[0]!.options).toEqual(['Reject', 'Accept'])
   expect(finishes(hub, '/requests/req_2/answer/finish')[0]!.body).toMatchObject({ decision: 'send', replacement: '' })
+  expect(finishes(hub, '/requests/req_2/answer/finish')[0]!.body.note).toBeUndefined()
   expect(finishes(hub, '/requests/req_1/review/finish').length).toBe(0)
 })
 
-test('text typed under Other becomes the answer only after a second yes', OPTIONS, async ($, on) => {
+test('text typed under Other is the member\'s note, added below the answer after a second Accept', OPTIONS, async ($, on) => {
   const hub = fakeHub()
   hub.inbox.incoming.shift()
-  const seen = stubEngine(on, hub, { typing: '', answers: ['It is 16.4, upgraded last week.', 'Send'] })
+  const seen = stubEngine(on, hub, { typing: '', answers: ['Upgraded last week, ask me about the rollback.', 'Accept'] })
   await $.session.start(CHAT)
   for (let i = 0; i < 4; i++) await seen.clock.advance(1)
-  expect(seen.asks[1]!.options).toEqual(['Cancel', 'Send'])
-  expect(seen.asks[1]!.question).toMatch(/send this to carol instead\?[\s\S]*│ It is 16\.4, upgraded last week\./)
-  expect(finishes(hub, '/requests/req_2/answer/finish')[0]!.body).toMatchObject({ decision: 'send', replacement: 'It is 16.4, upgraded last week.' })
+  expect(seen.asks[1]!.options).toEqual(['Reject', 'Accept'])
+  expect(seen.asks[1]!.question).toMatch(/send the answer with your note to carol\?/)
+  expect(seen.logs.join('\n')).toMatch(/with your note, this is what carol gets:\n│ It is 16\.4\.\n│ \n│ Note from bob:\n│ Upgraded last week, ask me about the rollback\./)
+  expect(finishes(hub, '/requests/req_2/answer/finish')[0]!.body).toMatchObject({ decision: 'send', replacement: '', note: 'Upgraded last week, ask me about the rollback.' })
 })
 
-test('after Later nothing more is asked until the turn ends or /hub next', OPTIONS, async ($, on) => {
+test('Reject sends nothing and keeps the draft parked', OPTIONS, async ($, on) => {
+  const hub = fakeHub()
+  hub.inbox.incoming.shift()
+  const seen = stubEngine(on, hub, { typing: '', answers: ['Reject'] })
+  await $.session.start(CHAT)
+  for (let i = 0; i < 3; i++) await seen.clock.advance(1)
+  expect(finishes(hub, '/requests/req_2/answer/finish').map(c => c.body.decision)).toEqual(['reject'])
+  expect(seen.logs.join('\n')).toMatch(/nothing sent to carol; the draft waits in \/hub/)
+})
+
+test('send_answer is approved in the chat: a long answer is shown whole, the hub form is not used', OPTIONS, async ($, on) => {
+  const hub = fakeHub()
+  const seen = stubEngine(on, hub, { typing: 'x', answers: ['Accept'] })
+  await $.session.start(CHAT)
+  await seen.clock.advance(1)
+  const long = Array.from({ length: 40 }, (_, i) => `Line ${i + 1} of the answer, with enough words to wrap in a narrow terminal window.`).join('\n')
+  const res = (await $.tool.call({ tool: 'mcp__plugin_team-hub_team-hub__send_answer', request_id: 'req_2', answer: long } as never)) as unknown
+  expect(finishes(hub, '/requests/req_2/answer/start')[0]!.body).toEqual({ draft: long })
+  const shown = seen.logs.join('\n')
+  for (const n of [1, 20, 40]) expect(shown).toContain(`│ Line ${n} of the answer`)
+  expect(seen.logs.every(l => l.length <= 2000)).toBe(true)
+  expect(seen.asks.at(-1)!.options).toEqual(['Reject', 'Accept'])
+  expect(JSON.stringify(res)).toMatch(/Sent to carol/)
+})
+
+test('after Later nothing more is asked until the turn ends or /hub next; a closed answer dialog keeps the draft', OPTIONS, async ($, on) => {
   const hub = fakeHub()
   const seen = stubEngine(on, hub, { typing: '', answers: ['Later'] })
   await $.session.start(CHAT)
@@ -430,7 +462,8 @@ test('after Later nothing more is asked until the turn ends or /hub next', OPTIO
   await seen.clock.advance(1)
   expect(seen.asks.length).toBe(3)
   expect(seen.asks[2]!.question).toMatch(/alice asks/)
-  expect(hub.calls.some(c => c.path.endsWith('/finish'))).toBe(false)
+  expect(hub.calls.some(c => c.path.endsWith('/review/finish'))).toBe(false)
+  expect(finishes(hub, '/requests/req_2/answer/finish').map(c => c.body.decision)).toEqual(['reject'])
 })
 
 test('Enter on a decline reason dialog cancels the decline', OPTIONS, async ($, on) => {
@@ -932,4 +965,85 @@ test('a typed request is summed up at once, from the request, not from plugin ro
   for (let i = 0; i < 20; i++) await seen.clock.advance(30_000)
   expect(seen.models.length).toBe(settled)
   expect(((await $.command.run({ command: 'hub', args: 'status' } as never)) as { text: string }).text).toMatch(/Summary: written \d\d:\d\d UTC/)
+})
+
+// ---------------------------------------------------------------- replies reach the session that asked
+
+test('every hub call names this session; ask_teammate carries it to the hub', OPTIONS, async ($, on) => {
+  const hub = fakeHub()
+  const seen = stubEngine(on, hub, { typing: 'x' })
+  await $.session.start(CHAT)
+  await seen.clock.advance(1)
+  expect(hub.calls.filter(c => c.path === '/inbox').every(c => c.session === 'sess-bob-0001')).toBe(true)
+  await $.tool.call({ tool: ASK, to: 'alice', topic: 'images', question: 'Which image?' } as never)
+  expect(seen.askInputs[0]).toMatchObject({ to: 'alice', from_session: 'sess-bob-0001' })
+})
+
+function routedHub(session: string | null, live: boolean) {
+  const hub = fakeHub()
+  hub.inbox.outgoing = [{ id: 'req_mine01', to: 'alice', subject: 'images', state: 'answered', at: Date.now(), session, sessionLive: live } as never]
+  const answer = hub.answer
+  hub.answer = (path, body) =>
+    path === '/requests/req_mine01/result'
+      ? { id: 'req_mine01', to: 'alice', subject: 'images', state: 'answered', answer: 'Use 16.4.', forModel: '<teammate_answer from="alice" request="req_mine01">\nUse 16.4.\n</teammate_answer>' }
+      : answer(path, body)
+  return hub
+}
+
+test('a reply tagged with this session comes into this chat, even without the ask in memory', OPTIONS, async ($, on) => {
+  const hub = routedHub('sess-bob-0001', true)
+  const seen = stubEngine(on, hub, { typing: '' })
+  await $.session.start(CHAT)
+  for (let i = 0; i < 4; i++) await seen.clock.advance(1)
+  expect(seen.submits.filter(s => /<teammate_answer from="alice"/.test(s.text)).length).toBe(1)
+  expect(seen.toasts.join('\n')).not.toMatch(/got a reply/)
+})
+
+test("another running session's reply is left to it: no delivery, no /hub toast here", OPTIONS, async ($, on) => {
+  const hub = routedHub('sess-bob-other', true)
+  hub.inbox.outgoing[0]!.state = 'pending'
+  const seen = stubEngine(on, hub, { typing: '' })
+  await $.session.start(CHAT)
+  await seen.clock.advance(1)
+  hub.inbox.outgoing[0]!.state = 'answered'
+  await seen.clock.advance(30_000)
+  for (let i = 0; i < 3; i++) await seen.clock.advance(1)
+  expect(hub.calls.some(c => c.path === '/requests/req_mine01/result')).toBe(false)
+  expect(seen.toasts.join('\n')).not.toMatch(/got a reply/)
+})
+
+test('a reply whose session has ended is shown here as a /hub toast', OPTIONS, async ($, on) => {
+  const hub = routedHub('sess-bob-other', false)
+  hub.inbox.outgoing[0]!.state = 'pending'
+  const seen = stubEngine(on, hub, { typing: '' })
+  await $.session.start(CHAT)
+  await seen.clock.advance(1)
+  hub.inbox.outgoing[0]!.state = 'answered'
+  await seen.clock.advance(30_000)
+  for (let i = 0; i < 3; i++) await seen.clock.advance(1)
+  expect(seen.toasts.join('\n')).toMatch(/1 of your questions got a reply/)
+})
+
+// ---------------------------------------------------------------- consultations
+
+test('a consultation reply says who is still out; after 15 minutes Claude is told once to answer with what it has', OPTIONS, async ($, on) => {
+  const hub = fakeHub()
+  hub.inbox.incoming.shift() // req_2 from carol is accepted: bob consults alice and dave
+  hub.inbox.outgoing = [
+    { id: 'req_c1', to: 'alice', subject: 'db', state: 'answered', at: Date.now(), createdAt: Date.now() - 16 * 60_000, session: 'sess-bob-0001', sessionLive: true, forRequest: 'req_2' },
+    { id: 'req_c2', to: 'dave', subject: 'db', state: 'pending', at: null, createdAt: Date.now() - 16 * 60_000, session: 'sess-bob-0001', sessionLive: true, forRequest: 'req_2' },
+  ] as never
+  const answer = hub.answer
+  hub.answer = (path, body) =>
+    path === '/requests/req_c1/result'
+      ? { id: 'req_c1', to: 'alice', subject: 'db', state: 'answered', answer: 'Use 16.4.', forRequest: 'req_2', forModel: 'alice answered your question req_c1. This was your consultation for question req_2.' }
+      : answer(path, body)
+  const seen = stubEngine(on, hub, { typing: '' })
+  await $.session.start(CHAT)
+  for (let i = 0; i < 4; i++) await seen.clock.advance(1)
+  const texts = seen.submits.map(s => s.text)
+  expect(texts.some(t => /consultation for question req_2[\s\S]*Still waiting on: dave \(for req_2\)/.test(t))).toBe(true)
+  expect(texts.filter(t => /Send the consolidated answer to req_2 now/.test(t)).length).toBe(1)
+  for (let i = 0; i < 3; i++) await seen.clock.advance(30_000)
+  expect(seen.submits.filter(s => /Send the consolidated answer to req_2 now/.test(s.text)).length).toBe(1)
 })

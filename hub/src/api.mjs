@@ -2,7 +2,7 @@
 // and every approval goes through gate.mjs, exactly as the MCP forms do:
 // a start call mints a one-time approval for the text shown, a finish call
 // spends it with the member's decision.
-import { isGateError, makeGate } from './gate.mjs';
+import { isGateError, makeGate, sessionSeen } from './gate.mjs';
 import { audit, issueAccessToken } from './db.mjs';
 
 const MAX_JSON = 64 * 1024;
@@ -29,6 +29,9 @@ const str = (v) => (typeof v === 'string' ? v : undefined);
 export async function handleApi(req, url, { db, secret, member, config }) {
   const gate = makeGate({ db, secret, member, config });
   const path = url.pathname.replace(/^\/api/, '');
+  // The plugin names its Claude Code session on every call: a reply goes
+  // back to the session that asked while that session is running.
+  sessionSeen(member.handle, req.headers['x-team-hub-session']);
   const m = /^\/requests\/(req_[A-Za-z0-9_-]{1,40})\/(review|answer)\/(start|finish)$/.exec(path);
   try {
     if (req.method === 'GET' && path === '/inbox') return [200, gate.inbox()];
@@ -72,6 +75,7 @@ export async function handleApi(req, url, { db, secret, member, config }) {
         decision: str(body.decision),
         replacement: str(body.replacement),
         reason: str(body.reason),
+        note: str(body.note),
       });
       return [200, { outcome: res.outcome, text: res.text ?? null, edited: res.edited ?? false }];
     }

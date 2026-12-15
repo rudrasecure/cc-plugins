@@ -72,7 +72,7 @@ while IFS= read -r line; do
     *'"method":"initialize"'*)
       # Stay on the 2025 handshake: a channel server on 2026-07-28 cannot
       # deliver channel messages.
-      say '{"jsonrpc":"2.0","id":'"$id"',"result":{"protocolVersion":"2025-06-18","capabilities":{"experimental":{"claude/channel":{}}},"serverInfo":{"name":"team-hub-channel","version":"0.6.0"},"instructions":"Wake-ups from the team hub. They carry no content; the team-hub mod handles them."}}'
+      say '{"jsonrpc":"2.0","id":'"$id"',"result":{"protocolVersion":"2025-06-18","capabilities":{"experimental":{"claude/channel":{}}},"serverInfo":{"name":"team-hub-channel","version":"0.7.0"},"instructions":"Wake-ups from the team hub. They carry no content; the team-hub mod handles them."}}'
       [ -n "$poller" ] || { poll & poller=$!; } ;;
     *'"method":"ping"'*) say '{"jsonrpc":"2.0","id":'"$id"',"result":{}}' ;;
     *'"method":"notifications/'*) : ;;

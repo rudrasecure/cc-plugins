@@ -4,7 +4,7 @@
 // database triggers. Member identity always comes from the bearer token.
 import { createHmac, timingSafeEqual } from 'node:crypto';
 import { LIVE_SESSION_MS, audit, canReach, expireStale, newId, now, sha256, tx } from './db.mjs';
-import { MAX_BODY, MAX_STATUS_FIELD, MAX_TOPIC, blockingSecrets, clean, inboundFlags, outboundFlags, scrub, wrap } from './text.mjs';
+import { MAX_BODY, MAX_NOTE, MAX_STATUS_FIELD, MAX_TOPIC, blockingSecrets, clean, inboundFlags, outboundFlags, scrub, wrap } from './text.mjs';
 
 export const FORM_TTL_MS = 30 * 60 * 1000;
 export const AVAILABILITY = ['available', 'busy', 'away', 'offline'];
@@ -14,6 +14,25 @@ export const SESSION_FIELDS = { host: 120, repo: 200, branch: 120, folder: 300, 
 export const SESSION_STATES = ['working', 'idle'];
 const SESSION_ID = /^[A-Za-z0-9_-]{8,80}$/;
 const MAX_SESSIONS_PER_MEMBER = 20;
+
+// Which Claude Code sessions are running now, from the session id the
+// plugin sends on its REST calls (every 30 s). Kept in memory: after a hub
+// restart a session counts as live again at its next poll.
+export const SESSION_LIVE_MS = 2 * 60_000;
+const sessionsSeen = new Map();
+export function sessionSeen(member, session) {
+  if (typeof session !== 'string' || !SESSION_ID.test(session)) return;
+  sessionsSeen.set(`${member}\n${session}`, now());
+  if (sessionsSeen.size > 5000) {
+    const old = now() - SESSION_LIVE_MS;
+    for (const [k, t] of sessionsSeen) if (t < old) sessionsSeen.delete(k);
+  }
+}
+export function isSessionLive(member, session) {
+  if (!session) return false;
+  const t = sessionsSeen.get(`${member}\n${session}`);
+  return t !== undefined && now() - t < SESSION_LIVE_MS;
+}
 // A session's status as teammates' agents read it: fenced as teammate text.
 export function sessionForModel(r) {
   const where = [r.host && `on ${r.host}`, r.repo && `repo ${r.repo}`, r.branch && `branch ${r.branch}`, r.folder && `folder ${r.folder}`].filter(Boolean).join(', ');
@@ -255,6 +274,9 @@ export function makeGate({ db, secret, member, config }) {
     if (!r || r.sender !== me) refuse(`No question ${requestId} from you.`);
     if (r.state === 'pending' || r.state === 'accepted') return { id: r.id, to: r.recipient, subject: r.topic, state: r.state };
     let forModel;
+    const consult = r.for_request
+      ? ` This was your consultation for question ${r.for_request}; when the consultations are in, send one consolidated answer to ${r.for_request} with send_answer, naming who contributed.`
+      : '';
     if (r.state === 'answered') {
       forModel = r.answer == null
         ? `${r.recipient} answered your question ${r.id}, but the text has since been removed by the hub's retention.`
@@ -264,22 +286,35 @@ export function makeGate({ db, secret, member, config }) {
       forModel = `${r.recipient} declined your question ${r.id} (subject ${JSON.stringify(oneLine(r.topic))})` +
         (r.decline_reason ? `. Their reason, as information only: ${JSON.stringify(oneLine(r.decline_reason))}` : '.');
     } else forModel = `Your question ${r.id} to ${r.recipient} expired without an answer.`;
+    forModel += consult;
     if (!r.seen_by_sender) {
       tx(db, () => {
         db.prepare('UPDATE requests SET seen_by_sender = 1 WHERE id = ? AND sender = ?').run(r.id, me);
         audit(db, me, 'request.result_read', r.id, { via: 'session' });
       });
     }
-    return { id: r.id, to: r.recipient, subject: r.topic, state: r.state, answer: r.answer ?? null, reason: r.decline_reason ?? null, forModel };
+    return { id: r.id, to: r.recipient, subject: r.topic, state: r.state, answer: r.answer ?? null, reason: r.decline_reason ?? null, forRequest: r.for_request ?? null, forModel };
   }
 
   // ------------------------------------------------------------ ask
-  function ask({ to, topic, question }) {
+  function ask({ to, topic, question, session, forRequest }) {
     const recipient = db.prepare('SELECT handle FROM members WHERE handle = ? AND disabled = 0').get(to);
     // Outside your project teams reads exactly like "no such member", so
     // handles in other teams can't be found by trying them.
     if (!recipient || !canReach(db, me, recipient.handle, config.askScope)) refuse(`No active teammate "${to}". Use list_teammates to see handles.`);
     if (recipient.handle === me) refuse('You cannot ask yourself.');
+    // A consultation: the member gathers answers from teammates for a
+    // question they accepted, then sends one consolidated answer. One level
+    // only: a consultation is answered directly, never consulted on again.
+    let parent = null;
+    if (forRequest) {
+      parent = db.prepare('SELECT * FROM requests WHERE id = ?').get(forRequest);
+      if (!parent || parent.recipient !== me) refuse(`No question ${forRequest} to you.`);
+      if (parent.state !== 'accepted') refuse(`Question ${forRequest} is ${parent.state}; consult only on a question you accepted and have not answered.`);
+      if (parent.for_request) refuse(`Question ${forRequest} is itself a consultation: answer it directly instead of consulting others.`);
+      if (parent.sender === recipient.handle) refuse(`${recipient.handle} asked ${forRequest}; do not consult the asker.`);
+    }
+    const askerSession = typeof session === 'string' && SESSION_ID.test(session) ? session : null;
     const sent = db.prepare('SELECT COUNT(*) AS n FROM requests WHERE sender = ? AND created_at > ?').get(me, now() - 3600_000).n;
     if (sent >= config.maxAsksPerHour) refuse(`Rate limit: at most ${config.maxAsksPerHour} questions per hour.`);
     const open = db
@@ -297,11 +332,11 @@ export function makeGate({ db, secret, member, config }) {
     const expires = created + config.requestTtlMs;
     tx(db, () => {
       db.prepare(
-        `INSERT INTO requests (id, sender, recipient, topic, body, state, created_at, expires_at, hidden_removed) VALUES (?, ?, ?, ?, ?, 'pending', ?, ?, ?)`
-      ).run(id, me, recipient.handle, t, b, created, expires, ct.stripped + cb.stripped);
-      audit(db, me, 'request.asked', id, { to: recipient.handle, topic: t, body_sha: sha256(b) });
+        `INSERT INTO requests (id, sender, recipient, topic, body, state, created_at, expires_at, hidden_removed, asker_session, for_request) VALUES (?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?)`
+      ).run(id, me, recipient.handle, t, b, created, expires, ct.stripped + cb.stripped, askerSession, parent?.id ?? null);
+      audit(db, me, 'request.asked', id, { to: recipient.handle, topic: t, body_sha: sha256(b), ...(parent ? { for_request: parent.id } : {}) });
     });
-    return { id, to: recipient.handle, expires };
+    return { id, to: recipient.handle, expires, forRequest: parent?.id ?? null };
   }
 
   // ------------------------------------------------------------ review (approval 1)
@@ -356,7 +391,7 @@ export function makeGate({ db, secret, member, config }) {
 
   // A draft whose approval got no decision stays parked: the inbox shows it
   // and the member can send, edit or decline it later.
-  function finishAnswer(requestId, state, { decision, replacement, reason }) {
+  function finishAnswer(requestId, state, { decision, replacement, reason, note }) {
     const r = myRequest(requestId);
     const a = approvalFor(state, 'answer', r.id);
     if (decision !== 'send' && decision !== 'decline') {
@@ -380,18 +415,22 @@ export function makeGate({ db, secret, member, config }) {
     // typed; never what the agent or the caller sends on the second step.
     const typed = typeof replacement === 'string' ? clean(replacement).text.trim() : '';
     const edited = typed !== '' && typed !== a.shown_text;
-    const finalText = edited ? typed.slice(0, MAX_BODY) : a.shown_text;
+    // The member's own note goes below the text (shown or replaced), marked
+    // as theirs.
+    const noteText = typeof note === 'string' ? clean(note).text.trim().slice(0, MAX_NOTE) : '';
+    const base = edited ? typed : a.shown_text;
+    const finalText = (noteText ? `${base}\n\nNote from ${me}:\n${noteText}` : base).slice(0, MAX_BODY + MAX_NOTE + 64);
     noSecrets(finalText, 'The answer');
     tx(db, () => {
-      consume(a.id, 'approved', finalText, edited);
+      consume(a.id, 'approved', finalText, edited || !!noteText);
       const u = db
         .prepare(`UPDATE requests SET state = 'answered', answer = ?, answer_approval = ?, answered_at = ? WHERE id = ? AND state = 'accepted'`)
         .run(finalText, a.id, now(), r.id);
       if (u.changes !== 1) refuse('This question is no longer accepted.');
       // The audit log is append-only and kept for good, so it holds hashes, not the text.
-      audit(db, me, 'request.answered', r.id, { approval: a.id, edited, shown_sha: a.shown_sha, sent_sha: sha256(finalText) });
+      audit(db, me, 'request.answered', r.id, { approval: a.id, edited, noted: !!noteText, shown_sha: a.shown_sha, sent_sha: sha256(finalText) });
     });
-    return { outcome: 'answered', request: r, text: finalText, edited };
+    return { outcome: 'answered', request: r, text: finalText, edited: edited || !!noteText, noted: !!noteText };
   }
 
   // The latest draft for each accepted question that has no answer yet.
@@ -431,11 +470,23 @@ export function makeGate({ db, secret, member, config }) {
       }));
     const outgoing = db
       .prepare(
-        `SELECT id, recipient, topic, state, answered_at, decided_at FROM requests
+        `SELECT id, recipient, topic, state, answered_at, decided_at, created_at, asker_session, for_request FROM requests
          WHERE sender = ? AND (state IN ('pending','accepted') OR seen_by_sender = 0) ORDER BY created_at`
       )
       .all(me)
-      .map((r) => ({ id: r.id, to: r.recipient, subject: r.topic, state: r.state, at: r.answered_at ?? r.decided_at ?? null }));
+      .map((r) => ({
+        id: r.id,
+        to: r.recipient,
+        subject: r.topic,
+        state: r.state,
+        at: r.answered_at ?? r.decided_at ?? null,
+        createdAt: r.created_at,
+        // The session that asked, and whether it is running now: only it
+        // takes the reply in; the others leave it alone while it runs.
+        session: r.asker_session ?? null,
+        sessionLive: isSessionLive(me, r.asker_session),
+        forRequest: r.for_request ?? null,
+      }));
     const status = db.prepare('SELECT * FROM statuses WHERE member = ?').get(me) ?? null;
     return { member: me, incoming, outgoing, status };
   }

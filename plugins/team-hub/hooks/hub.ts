@@ -144,13 +144,46 @@ export function reviewQuestion(q: { from: string; subject: string; body: string;
   return { text: `${head}\n\n${body}${flags}\n\n${tail}`, fits }
 }
 
-export function answerQuestion(d: { from: string; subject: string; draft: string; flags: string[] }): { text: string; fits: boolean } {
-  const fits = fitsInChat(d.draft)
-  const head = `Team hub: send this answer to ${d.from}? (their question: "${oneLine(d.subject)}")`
-  const body = fits ? quote(d.draft) : `(${d.draft.length} characters, too long to show here: edit and send it in /hub)`
-  const flags = d.flags.length ? `\nOutbound filter flagged: ${d.flags.join('; ')}` : ''
-  const tail = fits ? 'Exactly this text is sent. To change it, type your own text under "Other". Send?' : 'Open it in /hub?'
-  return { text: `${head}\n\n${body}${flags}\n\n${tail}`, fits }
+// The answer approval: the whole text is printed into the
+// conversation first, in rows the terminal draws in full, then a two-choice
+// dialog. Reject is first, so a stray Enter sends nothing.
+export const ANSWER_CHOICES = ['Reject', 'Accept'] as const
+const LOG_ROW = 1900
+
+export function answerRows(d: { from: string; subject: string; draft: string }, head?: string): string[] {
+  const title = head ?? `team hub: Claude's answer to ${d.from} ("${oneLine(d.subject).slice(0, 80)}"), in full:`
+  const rows: string[] = []
+  let cur = title
+  for (const line of quote(d.draft).split('\n')) {
+    const add = `\n${line}`
+    if (cur.length + add.length > LOG_ROW && cur !== title) {
+      rows.push(cur)
+      cur = line.slice(0, LOG_ROW)
+    } else cur += add.slice(0, LOG_ROW)
+  }
+  rows.push(cur)
+  return rows
+}
+
+export function answerPrompt(d: { from: string; flags: string[] }, withNote = false): string {
+  const flags = d.flags.length ? ` Outbound filter flagged: ${d.flags.join('; ')}.` : ''
+  return withNote
+    ? `Team hub: send the answer with your note to ${d.from}? The full text is shown above.${flags}`
+    : `Team hub: send this answer to ${d.from}? The full text is shown above.${flags} To add your own note below it, type it under "Other".`
+}
+
+// What the hub sends when the member adds a note (it composes the same).
+export function withNote(draft: string, member: string, note: string): string {
+  return `${draft}\n\nNote from ${member}:\n${note}`
+}
+
+// A reply to a question is this session's to take in when this session asked
+// it; another running session's reply is left to that session.
+export function replyIsMine(o: { id: string; session?: string | null }, session: string, asked: readonly string[]): boolean {
+  return o.session ? o.session === session : asked.includes(o.id)
+}
+export function replyIsElsewhere(o: { session?: string | null; sessionLive?: boolean }, session: string): boolean {
+  return !!o.session && o.session !== session && !!o.sessionLive
 }
 
 export function subjectOf(box: Inbox | null, id: string): IncomingItem | undefined {

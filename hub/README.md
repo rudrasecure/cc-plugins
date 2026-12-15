@@ -30,7 +30,7 @@ Same bearer token as `/mcp` (or a short-lived access token from `/api/token`). L
 
 | Route | Does |
 |---|---|
-| `GET /api/inbox` | Waiting questions (subjects only), parked drafts, your questions' states, your status. Marks nothing as read |
+| `GET /api/inbox` | Waiting questions (subjects only), parked drafts, your questions' states, your status. Each of your questions carries the session that asked it, whether that session is running (`sessionLive`), and `forRequest` for a consultation. Marks nothing as read |
 | `POST /api/presence` | `{availability}`: `available`, `busy`, `away` or `offline`. No work content |
 | `POST /api/sessions/status` | `{session, host, repo, branch, folder, task, areas, ask_me_about, state}`: publish or refresh this session's status (at most 20 per member). Unchanged content only marks it live |
 | `POST /api/sessions/end` | `{session}`: take it down |
@@ -121,6 +121,12 @@ Put it behind a TLS reverse proxy. The plugin's hub URL is the proxy's base URL.
 | `HUB_SSO_ONLY` | off | If `1`, admin-issued keys stop working: members must sign in |
 
 Requests with an `Origin` header are refused, so a web page cannot drive the hub from a member's browser. The SSO pages under `/auth/` are the exception: they accept only forms from the hub's own origin.
+
+### Replies to the asking session, consultations, notes
+
+- **Routing.** The plugin sends `X-Team-Hub-Session: <session id>` on every REST call and `from_session` with `ask_teammate`. The hub stores the asking session on the question and keeps, in memory, when each session last called in (live for 2 minutes).
+- **Consultations.** `ask_teammate` takes `for_request`: a question the caller accepted and has not answered. Never to its asker, never on a consultation. The consulted teammate's agent is told to answer directly; the reply tells the consulting agent to send one consolidated answer.
+- **Notes.** `POST /api/requests/:id/answer/finish` takes `note`, and the `send_answer` form has a note field: the hub adds it below the approved text as "Note from <member>:". The form's choices are Accept (send) and Reject (send nothing; the draft is parked).
 
 ### Automatic status, replies, and the admin page
 

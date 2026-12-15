@@ -109,6 +109,9 @@ export function wrap(tag, attrs, body) {
   return `<${tag} ${a}>\n${neutralise(body)}\n</${tag}>`;
 }
 
+// A member's own note, added below the answer their agent drafted.
+export const MAX_NOTE = 2000;
+
 export function quoteForForm(s) {
   return String(s)
     .split('\n')

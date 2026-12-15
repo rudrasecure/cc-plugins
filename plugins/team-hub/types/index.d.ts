@@ -25,6 +25,12 @@ export interface OutgoingItem {
   subject: string
   state: 'pending' | 'accepted' | 'answered' | 'declined' | 'expired'
   at: number | null
+  createdAt?: number
+  // The Claude Code session that asked, and whether it is running now.
+  session?: string | null
+  sessionLive?: boolean
+  // Set on a consultation: the question it gathers answers for.
+  forRequest?: string | null
 }
 
 export interface Inbox {
