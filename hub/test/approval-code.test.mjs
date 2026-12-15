@@ -267,7 +267,7 @@ test('HTTPS: the hub serves TLS with the given certificate, and plain http only 
   await new Promise((r) => probe.listen(0, '127.0.0.1', r));
   const httpPort = probe.address().port;
   await new Promise((r) => probe.close(r));
-  const h = await hubWith(null, { tlsCert: cert, tlsKey: key, httpPort });
+  const h = await hubWith(null, { tlsCert: cert, tlsKey: key, httpPort, caCert: cert });
   try {
     assert.match(h.hub.url, /^https:/);
     const body = await new Promise((resolve, reject) =>
@@ -280,6 +280,8 @@ test('HTTPS: the hub serves TLS with the given certificate, and plain http only 
     );
     assert.equal(body, '{"ok":true}');
     assert.equal((await fetch(`${h.hub.plainUrl}/healthz`)).status, 200);
+    // The CA certificate is served for members to fetch (here: the cert itself stands in).
+    assert.match(await (await fetch(`${h.hub.plainUrl}/ca.pem`)).text(), /BEGIN CERTIFICATE/);
   } finally {
     h.close();
   }

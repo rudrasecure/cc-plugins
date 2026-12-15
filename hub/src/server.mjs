@@ -63,6 +63,9 @@ export function loadConfig(env = process.env) {
     tlsCert: env.HUB_TLS_CERT ?? '',
     tlsKey: env.HUB_TLS_KEY ?? '',
     httpPort: env.HUB_HTTP_PORT ? Number(env.HUB_HTTP_PORT) : null,
+    // A private CA's certificate (PEM), served at /ca.pem so members can
+    // fetch it and check its fingerprint before they trust it.
+    caCert: env.HUB_CA_CERT ?? '',
     // Offline alerts to the team chat, see src/alerts.mjs.
     alertWebhook: env.HUB_ALERT_WEBHOOK ?? '',
     alertKind: (env.HUB_ALERT_KIND ?? 'generic').toLowerCase(),
@@ -220,6 +223,10 @@ export async function startHub(config = loadConfig(), { db = openDb(config.dbPat
     try {
       const url = new URL(req.url, 'http://hub.local');
       if (url.pathname === '/healthz') return json(res, 200, { ok: true });
+      if (url.pathname === '/ca.pem' && config.caCert) {
+        res.writeHead(200, { 'content-type': 'application/x-pem-file', 'content-disposition': 'attachment; filename="team-hub-ca.pem"', 'cache-control': 'no-store' });
+        return res.end(readFileSync(config.caCert));
+      }
       const isApi = url.pathname.startsWith('/api/');
       const isAdminPage = url.pathname === '/admin' || url.pathname.startsWith('/admin/');
       if (url.pathname !== '/mcp' && !isApi && !isAdminPage && !url.pathname.startsWith('/auth/') && url.pathname !== '/auth') return json(res, 404, { error: 'not found' });
